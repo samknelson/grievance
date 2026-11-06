@@ -169,7 +169,7 @@ function sirius_smf_node_tab_worker_autotag_history($worker_node) {
 		// Get the threshold
 		$threshold = NULL;
 		if ($election_node) {
-			$policy_nid = $election_node->field_sirius_policy['und'][0]['target_id'];
+			$policy_nid = $election_node->field_sirius_trust_policy['und'][0]['target_id'];
 			if (!$policy_lookup[$policy_nid]) { $policy_lookup[$policy_nid] = node_load($policy_nid); }
 			$threshold = Sirius_Smf_Eligibility_Plugin_Buildup::getInstance()->threshold_from_worker_and_policy($worker_node, $policy_lookup[$policy_nid]);
 		}
