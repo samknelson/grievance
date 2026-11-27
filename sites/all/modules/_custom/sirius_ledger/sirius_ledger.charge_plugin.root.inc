@@ -41,6 +41,13 @@ class Sirius_Ledger_Charge_Plugin extends Sirius_Plugin {
 			$entry['ledger_json']['plugin']['type_name'] = $this->name;
 		}
 
+		// Category stamp (see sirius_ledger.payment_category.inc). A plugin may set it on the entry
+		// itself; otherwise it comes from the plugin instance's settings, if it has a "category" setting.
+		// Adjustments pass through here too, so they carry the same stamp.
+		if (!$entry['ledger_json']['category'] && $context['policy_settings']['category']) {
+			$entry['ledger_json']['category'] = $context['policy_settings']['category'];
+		}
+
 		// Set the account
 		$account_nid = $context['policy_settings']['account'];
 		if (!$account_nid) {
@@ -123,8 +130,9 @@ class Sirius_Ledger_Charge_Plugin extends Sirius_Plugin {
 				$entry['ledger_json']['adjustment']['adjustment'] = $entry['ledger_amount'] - $previous_total;
 				$entry['ledger_json']['adjustment']['ts'] = $entry['ledger_ts'];
 
-				// Adjustments go in as of the current time.
-				$entry['ledger_ts'] = time();
+				// Adjustments go in as of the current time, unless the plugin asks to keep the date of the
+				// original charge (so that a later re-run of a following period can see the correction).
+				if (empty($context['adjustment_keep_ts'])) { $entry['ledger_ts'] = time(); }
 
 				// Memo that this is an adjustment
 				$entry['ledger_memo'] = 'ADJUSTMENT: ' . $entry['ledger_memo'];

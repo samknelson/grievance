@@ -9,6 +9,8 @@ require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledg
 require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.ea.inc';
 require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.accounts.inc';
 require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.payments.inc';
+require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.statement_month.inc';
+require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.payment_category.inc';
 require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.ar.inc';
 require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.invoices.inc';
 require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.balance.inc';
@@ -98,6 +100,7 @@ function sirius_ledger_sirius_config_links_alter(&$links) {
 	$links['ledger']['links']['sirius/config/ledger'] 					= array('title' => 'A/R Settings', 'description' => 'Settings for the A/R accounting system: ledger, dues, payments, charges, etc.');
 	$links['ledger']['links']['sirius/ledger/stripe/config']		= array('title' => 'Stripe Settings', 'description' => 'Settings for using the Stripe payment processor');
 	$links['ledger']['links']['sirius/ledger/stripe/idsearch']		= array('title' => 'Stripe ID Search', 'description' => 'Search for a specific Stripe ID');
+	$links['ledger']['links']['sirius/ledger/statement-month/backfill'] = array('title' => 'Accrual Backfill Queue', 'description' => 'Assign a statement month to each payment that does not have one yet.');
 	$links['ledger']['links']['sirius/ledger/accounts'] = array('title' => 'Accounts', 'description' => 'List of fund / accounts, e.g. Health and Welfare Fund, Employee Strike Fund, etc.');
 }
 

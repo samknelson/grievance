@@ -71,6 +71,8 @@ class Sirius_Smf_Charge_Plugin_Echp extends Sirius_Ledger_Charge_Plugin {
 	  $entry['ledger_memo'] = $memo;
 	  $entry['ledger_reference'] = $context['payperiod_node']->nid;
 		$entry['ledger_key'] = $context['payperiod_node']->nid;
+		// Every entry from this plugin is an hours purchase (see sirius_ledger.payment_category.inc).
+		$entry['ledger_json']['category'] = 'ee_hours_purchase';
 
 	  $context['entry'] = $entry;
 		return parent::charge($context, $mode);

@@ -127,6 +127,7 @@ trait Sirius_Ledger_Service_Stripe_Webhooks {
 
 	  $event_json = $this->object_to_json($event);
 	  list ($event_category, $event_type) = explode('.', $event['type']);
+		watchdog('sirius_ledger_stripe_webhook', "... Handling $event_category / $event_type");
 
 	  if ($event_category == 'setup_intent') {
 	  	$result = array('success' => FALSE, 'msg' => 'Payment method webhooks not implemented yet.');

@@ -620,6 +620,29 @@ function sirius_ledger_menu() {
     'file' => 'sirius_ledger.page_ar_search.inc',
   );
 
+  $items['sirius/ledger/statement-month/backfill'] = array(
+    'title' => 'Accrual Backfill Queue',
+    'description' => 'Assign a statement month to each payment that does not have one yet.',
+    'access arguments' => array('sirius ledger admin'),
+    'page callback' => 'sirius_ledger_page_statement_month_backfill',
+    'page arguments' => array(),
+    'file' => 'sirius_ledger.page_statement_month_backfill.inc',
+  );
+
+  // A local task of the queue, so that the config links page (sirius_page_config) shows it as a
+  // "Settings" button on the queue's own row. A single tab is never drawn on the pages themselves.
+  $items['sirius/ledger/statement-month/config'] = array(
+    'title' => 'Settings',
+    'description' => 'Settings for the Accrual Backfill Queue.',
+    'type' => MENU_LOCAL_TASK,
+    'tab_root' => 'sirius/ledger/statement-month/backfill',
+    'tab_parent' => 'sirius/ledger/statement-month/backfill',
+    'access arguments' => array('sirius ledger admin'),
+    'page callback' => 'drupal_get_form',
+    'page arguments' => array('sirius_ledger_statement_month_config'),
+    'file' => 'sirius_ledger.page_statement_month_config.inc',
+  );
+
   $items['sirius/ledger/balance/search/worker'] = array(
     'title' => 'Balance Search - Workers',
     'description' => '',

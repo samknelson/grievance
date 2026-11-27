@@ -53,6 +53,7 @@ function sirius_smf_sirius_config_links_alter(&$links) {
   $links['smf']['title'] = 'SMF';
   $links['smf']['links']['smf/register/config'] = array('title' => 'Registration Settings');
   $links['smf']['links']['sirius/smf/views-taxonomy-restrict-by-parent-config'] = array('title' => 'Views Taxonomy Restrict by Parent');
+  $links['smf']['links']['sirius/smf/assessment'] = array('title' => 'Interest and LD');
 }
 
 /**
@@ -303,6 +304,8 @@ function sirius_smf_report_cache_info() {
   sirius_require('sirius_smf', 'reports/ee_contrib_missing_charges.inc');
   sirius_require('sirius_smf', 'reports/oe_transition.inc');
   sirius_require('sirius_smf', 'reports/elections_missing_addlife.inc');
+  sirius_require('sirius_smf', 'reports/oe_transition_detail.inc');
+
 
 
   Sirius_Smf_Report_Empstatus::getInstance()->setInfo($items);
@@ -336,6 +339,7 @@ function sirius_smf_report_cache_info() {
   Sirius_Smf_Report_Ee_Contrib_Missing_Charges::getInstance()->setInfo($items);
   Sirius_Smf_Report_Oe_Transition::getInstance()->setInfo($items);
   Sirius_Smf_Report_Elections_Missing_Addlife::getInstance()->setInfo($items);
+  Sirius_Smf_Report_Oe_Transition_Detail::getInstance()->setInfo($items);
 
   return $items;
 }
@@ -440,14 +444,49 @@ function sirius_smf_sirius_flood_info() {
 function sirius_smf_sirius_plugin_info($class) {
   if ($class == 'ledger_charge') {
     sirius_require('sirius_ledger', 'sirius_ledger.charge_plugin.hourly.inc');
+    sirius_require('sirius_smf', 'sirius_smf.charge_plugin_assessment.inc');
     sirius_require('sirius_smf', 'sirius_smf.charge_plugin_interest.inc');
-    // sirius_require('sirius_smf', 'sirius_smf.charge_plugin_ld.inc');
+    sirius_require('sirius_smf', 'sirius_smf.charge_plugin_ld.inc');
     sirius_require('sirius_smf', 'sirius_smf.charge_plugin_echp.inc');
 
     $items = array();
     Sirius_Smf_Charge_Plugin_Interest::getInstance()->setInfo($items);
     Sirius_Smf_Charge_Plugin_Echp::getInstance()->setInfo($items);
-    // Sirius_Smf_Charge_Plugin_LD::getInstance()->setInfo($items);
+    Sirius_Smf_Charge_Plugin_LD::getInstance()->setInfo($items);
     return $items;
   }
+}
+
+/**
+ * The interest and LD purge page exists only on the stage site, and only for site admins.
+ * On production the page, its tab and its config button do not appear at all.
+ */
+
+function sirius_smf_page_assessment_purge_access() {
+  if (stripos(DRUPAL_ROOT, 'stage') === FALSE) { return FALSE; }
+  return user_access('sirius admin');
+}
+
+/**
+ * Employer invoices on this site use the SMF layout, which breaks the amount due into
+ * contributions, adjustments, interest, liquidated damages and payments.
+ */
+
+function sirius_smf_sirius_ledger_invoice_class_alter(&$class) {
+  sirius_require('sirius_smf', 'sirius_smf.invoices.inc');
+  $class = 'Sirius_Smf_Ledger_Invoices';
+}
+
+/**
+ * Implements hook_permission().
+ */
+
+function sirius_smf_permission() {
+  return array(
+    'sirius smf assessment settings' => array(
+      'title' => t('SMF Interest and LD: change live settings'),
+      'description' => t('Turn live interest and LD runs on or off for this site, and change the earliest as-of date a live run may use.'),
+      'restrict access' => TRUE,
+    ),
+  );
 }

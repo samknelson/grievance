@@ -163,7 +163,7 @@ class Sirius_Ledger_Charge_Plugin_Monthly extends Sirius_Ledger_Charge_Plugin {
 
 		if ($schedule == 'monthly') {
 			$charge_day = $context['policy_settings']['monthly']['charge_day'];
-			sirius_minilog("Executing monthly charge, day = $day, chage day = $charge_day");
+			sirius_minilog("Executing monthly charge, day = $day, charge day = $charge_day");
 
 			if (!$charge_day) { return array('success' => FALSE, 'msg' => "Configuration error, no charge day set."); }
 
