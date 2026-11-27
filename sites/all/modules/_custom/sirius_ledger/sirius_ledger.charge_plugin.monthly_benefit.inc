@@ -16,6 +16,17 @@ class Sirius_Ledger_Charge_Plugin_Monthly_Benefit extends Sirius_Ledger_Charge_P
 			'#options' => array(NULL => t('-- Select --')) + $benefit_options,
 		);
 
+		// Stamped on every entry that this plugin posts, including adjustments.
+		$category_options = sirius_ledger_payment_category_options();
+		if ($category_options) {
+			$form['settings']['category'] = array(
+				'#type' => 'select',
+				'#title' => 'Category',
+				'#options' => array(NULL => t('-- None --')) + $category_options,
+				'#description' => t('Every charge posted by this plugin is marked with this category.'),
+			);
+		}
+
 		$json = sirius_json_get($entity_node);
 		sirius_jsonfield_util_set_defaults($form['settings'], $this->entity_settings($entity_node, $plugin_uuid));
 

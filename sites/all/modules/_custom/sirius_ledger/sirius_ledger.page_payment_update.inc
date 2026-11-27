@@ -87,6 +87,36 @@ function sirius_ledger_node_tab_payment_update_form($form, &$form_state, $paymen
   	if ($ts > 1) { $form['payment']['datetime']['#default_value'] = date('Y-m-d H:i:s', $ts); }
   }
 
+	if (sirius_ledger_statement_month_enabled()) {
+		$form['payment']['statement_month'] = sirius_ledger_statement_month_element(
+			sirius_ledger_statement_month_get($payment_node),
+			t('Statement Month')
+		);
+		$form['payment']['statement_month']['help'] = array(
+			'#markup' => '<div class="description">' . t('The statement month that this payment should be applied to. Informational only; it does not affect balances.') . '</div>',
+		);
+	}
+
+	if (sirius_ledger_statement_month_enabled() && sirius_ledger_statement_defer_enabled()) {
+		$form['payment']['statement_defer'] = array(
+			'#type' => 'checkbox',
+			'#title' => t('Defer to S2'),
+			'#default_value' => sirius_ledger_statement_defer_get($payment_node),
+			'#description' => t('Check this if the payment has to be split across more than one statement month. Leave the statement month empty; the payment will be allocated in Sirius 2.'),
+		);
+	}
+
+	// Only payments in the one account that takes a category are asked for one.
+	if (sirius_ledger_payment_category_applies($payment_node)) {
+		$form['payment']['payment_category'] = array(
+			'#type' => 'select',
+			'#title' => t('Category'),
+			'#options' => array('' => t('-- Select --')) + sirius_ledger_payment_category_options(),
+			'#default_value' => sirius_ledger_payment_category_get($payment_node),
+			'#description' => t('What this payment or charge is for. Optional here; payments left without a category are listed in the Accrual Backfill Queue. Informational only; it does not affect balances.'),
+		);
+	}
+
 	$form['submit'] = array(
 		'#type' => 'submit',
 		'#value' => t('Submit'),
@@ -96,6 +126,14 @@ function sirius_ledger_node_tab_payment_update_form($form, &$form_state, $paymen
 }
 
 function sirius_ledger_node_tab_payment_update_form_validate($form, &$form_state) {
+	if (isset($form['payment']['statement_month'])) {
+		$result = sirius_ledger_statement_month_element_value($form_state['values']['payment']['statement_month']);
+		if (!$result['success']) { form_set_error('payment][statement_month', $result['msg']); }
+		if ($result['success'] && $result['ym'] && $form_state['values']['payment']['statement_defer']) {
+			form_set_error('payment][statement_defer', t('Please either select a statement month or check "Defer to S2", not both.'));
+		}
+	}
+
 	$payment_node = node_load($form_state['payment_nid']);
   $payment_type_tid = $payment_node->field_sirius_payment_type['und'][0]['tid'];
 	$payment_type_term = taxonomy_term_load($payment_type_tid);
@@ -136,6 +174,12 @@ function sirius_ledger_node_tab_payment_update_form_submit($form, &$form_state) 
 	$form_state['values']['payment']['dollar_amt'] = $form_state['values']['payment']['display_amt'];
 	if ($sign == 'payment' && $form_state['values']['payment']['dollar_amt'] > 0) {
 		$form_state['values']['payment']['dollar_amt'] *= -1;
+	}
+
+	// Convert the month / year picker into a "Y-m" string (or NULL, which clears the statement month).
+	if (isset($form['payment']['statement_month'])) {
+		$sm_result = sirius_ledger_statement_month_element_value($form_state['values']['payment']['statement_month']);
+		$form_state['values']['payment']['statement_month'] = $sm_result['ym'];
 	}
 
 	$result = sirius_ledger_payment_update($payment_node, $form_state['values']['payment']);

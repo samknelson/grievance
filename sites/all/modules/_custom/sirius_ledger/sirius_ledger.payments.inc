@@ -141,6 +141,10 @@ function sirius_ledger_payment_create($params) {
 
 	if ($params['json']) { sirius_json_set($payment_node, $params['json']); }
 
+	if ($params['statement_month']) {
+		sirius_ledger_statement_month_set($payment_node, $params['statement_month']);
+	}
+
 	$payment_node->field_sirius_datetime_created['und'][0]['value'] = gmdate('Y-m-d H:i:s');
 
 	sirius_ledger_payment_set_title($payment_node);
@@ -184,6 +188,29 @@ function sirius_ledger_payment_update($payment_node, $params) {
 	}
 
 	if ($params['json']) { sirius_json_set($payment_node, $params['json']); }
+
+	// Statement month ("Y-m"). Only touched if the caller passes the key; an empty value clears it.
+	if (array_key_exists('statement_month', $params)) {
+		sirius_ledger_statement_month_set($payment_node, $params['statement_month']);
+	}
+
+	// Category. Same rule: only touched if the caller passes the key, and only for payments in the one
+	// account that takes a category. A change is logged, as it is when made from the backfill queue.
+	if (array_key_exists('payment_category', $params) && sirius_ledger_payment_category_applies($payment_node)) {
+		$old_category = sirius_ledger_payment_category_get($payment_node);
+		$category_options = sirius_ledger_payment_category_options();
+		$new_category = (isset($category_options[$params['payment_category']]) ? $params['payment_category'] : NULL);
+		if ($new_category != $old_category) {
+			sirius_ledger_payment_category_set($payment_node, $new_category);
+			sirius_ledger_payment_category_log($payment_node->nid, $old_category, $new_category);
+		}
+	}
+
+	// "Defer to S2" flag. Same rule: only touched if the caller passes the key. A payment with a
+	// statement month is never deferred.
+	if (array_key_exists('statement_defer', $params) && sirius_ledger_statement_defer_enabled()) {
+		sirius_ledger_statement_defer_set($payment_node, ($params['statement_defer'] && !sirius_ledger_statement_month_get($payment_node)));
+	}
 
 	if ($params['datetime_created']) {
 		$payment_node->field_sirius_datetime_created['und'][0]['value'] = gmdate('Y-m-d H:i:s', strtotime($params['datetime_created']));
@@ -272,6 +299,7 @@ function sirius_ledger_payments_render($payment_nodes, $options = array()) {
 		$row[] = $status_options[$payment_node->field_sirius_payment_status['und'][0]['value']];
 		$row[] = $currency->render_amt(-1 * $payment_node->field_sirius_dollar_amt['und'][0]['value']);
 		if (!$options['hide_allocated']) { $row[] = $payment_node->field_sirius_ledger_allocated['und'][0]['value']; }
+		if ($options['show_statement_month']) { $row[] = sirius_ledger_statement_month_render_node($payment_node); }
 		$row[] = sirius_ledger_payment_memo($payment_node);
 		$row[] = join('', $tools);
 		$rows[] = array('data' => $row, 'class' => array($color));
@@ -284,6 +312,7 @@ function sirius_ledger_payments_render($payment_nodes, $options = array()) {
 	$header[] = t('Status');
 	$header[] = t('Amount');
 	if (!$options['hide_allocated']) { $header[] = t('Allocated?'); }
+	if ($options['show_statement_month']) { $header[] = t('Statement Month'); }
 	$header[] = t('Memo');
 
 	if (!$option['hide_tools']) {

@@ -17,5 +17,6 @@ function sirius_ledger_node_tab_ea_payments($ea_node) {
 
 	$options = array();
 	$options['hide_account'] = TRUE;
+	$options['show_statement_month'] = sirius_ledger_statement_month_enabled();
 	return sirius_ledger_payments_render($payments, $options);
 }

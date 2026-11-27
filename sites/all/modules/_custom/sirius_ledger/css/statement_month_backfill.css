@@ -1,0 +1,36 @@
+.sirius_ledger_smb_progress { margin: 0 0 1em 0; }
+.sirius_ledger_smb_progress_text { font-size: 1.15em; margin-bottom: 0.3em; }
+.sirius_ledger_smb_progress_bar { height: 10px; background: #ddd; border-radius: 5px; overflow: hidden; max-width: 600px; }
+.sirius_ledger_smb_progress_fill { height: 10px; background: #4a8f3c; }
+
+.sirius_ledger_smb_filters .form-item { display: inline-block; vertical-align: top; margin-right: 1.5em; }
+.sirius_ledger_smb_filters .form-type-checkbox { display: block; }
+
+.sirius_ledger_smb_table td { vertical-align: top; }
+.sirius_ledger_smb_sub { font-size: 0.85em; color: #666; }
+
+.sirius_ledger_smb_memo { font-size: 1.15em; font-weight: bold; background: #fff8c4; padding: 0.3em 0.5em; border-left: 4px solid #e0b400; min-width: 12em; }
+.sirius_ledger_smb_memo_empty { color: #999; font-style: italic; }
+
+.sirius_ledger_smb_assigned { color: #2e7d32; font-weight: bold; }
+.sirius_ledger_smb_unassigned { color: #b26a00; font-weight: bold; }
+.sirius_ledger_smb_deferred { color: #5b4a9e; font-weight: bold; }
+
+.sirius_ledger_smb_charges { max-height: 11em; overflow-y: auto; border: 1px solid #ddd; }
+.sirius_ledger_smb_charges table { margin: 0; width: 100%; font-size: 0.85em; }
+.sirius_ledger_smb_charges td, .sirius_ledger_smb_charges th { padding: 1px 6px; white-space: nowrap; }
+.sirius_ledger_smb_num { text-align: right; }
+/* Prior month's charged amount vs. the payment: exact = green, within a few dollars = yellow, within a percentage = red (see sirius/ledger/statement-month/config). */
+table.sirius_table tbody .sirius_ledger_smb_charges tbody tr.sirius_ledger_smb_match_exact td { background: #cdeec3; }
+table.sirius_table tbody .sirius_ledger_smb_charges tbody tr.sirius_ledger_smb_match_near td { background: #fff3a8; }
+table.sirius_table tbody .sirius_ledger_smb_charges tbody tr.sirius_ledger_smb_match_far td { background: #f8cfcf; }
+.sirius_ledger_smb_hint { font-size: 0.9em; margin-bottom: 0.2em; padding: 1px 6px; display: inline-block; }
+.sirius_ledger_smb_hint.sirius_ledger_smb_match_exact { background: #cdeec3; }
+.sirius_ledger_smb_hint.sirius_ledger_smb_match_near { background: #fff3a8; }
+.sirius_ledger_smb_hint.sirius_ledger_smb_match_far { background: #f8cfcf; }
+
+.sirius_ledger_smb_action { white-space: nowrap; min-width: 16em; }
+.sirius_ledger_smb_action .form-item { display: inline-block; margin: 0 0.3em 0 0; }
+.sirius_ledger_smb_action .messages { white-space: normal; }
+
+.sirius_ledger_smb_match_count { margin: 0.5em 0; }

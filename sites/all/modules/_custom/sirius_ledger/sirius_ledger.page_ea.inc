@@ -18,11 +18,11 @@ function sirius_ledger_node_tab_ea($ea_node) {
 	if ($access->access('ea_view', array('ea_node' => $ea_node))) { 
 		$balance = $ea->balance($ea_node);
 		$currency = sirius_ledger_currency_from_account_nid($account_nid);
-		$balance_render = $currency->render_amt($balance);
+		$balance_render = $currency->render_amt(-1 * $balance);
 
 		$html .= '<div class="sirius_callout_basic">';
 		$html .= '<h2>' . t('Outstanding Balance') . '</h2>';
-		$html .= sirius_fakerender_field('Balance Due:', $balance_render);
+		$html .= sirius_fakerender_field('Balance:', $balance_render);
 		$html .= '<br />';
 
 		$tools = array();

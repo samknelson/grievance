@@ -247,8 +247,11 @@ function sirius_ledger_ar_insert($entry) {
 	$sql_args[':ledger_json'] = json_encode($entry['ledger_json']);
 
 	$stmt = sirius_sql_query($sql, $sql_args);
+	$last_id = Database::getConnection()->lastInsertId();
 
 	sirius_ledger_balance_update($entry['ledger_participant'], $entry['ledger_account']);
+
+	return $last_id;
 }
 
 function sirius_ledger_ar_update($entry) {

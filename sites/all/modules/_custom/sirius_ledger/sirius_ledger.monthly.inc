@@ -64,3 +64,19 @@ function sirius_ledger_monthly_charge_worker($worker_nid, $mode, $ts) {
 	return $result;
 }
 
+
+
+
+function sirius_ledger_monthly_charge_employer($employer_nid, $mode, $ts) {
+	// Build the context
+	$context = array();
+	$context['employer_node'] = node_load($employer_nid);
+	$context['ts'] = $ts;
+	$context['trigger'] = 'monthly';
+	sirius_minilog("Generating monthly charges for " . $context['employer_node']->title);
+	sirius_minilog_indent();
+	$result = sirius_ledger_charge_plugin_charge_all($context, $mode);
+	sirius_minilog_outdent();
+	return $result;
+}
+
