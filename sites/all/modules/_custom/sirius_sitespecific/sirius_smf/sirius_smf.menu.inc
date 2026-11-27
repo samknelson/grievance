@@ -161,16 +161,14 @@ function sirius_smf_node_tabs() {
     'skip_node_view_check' => TRUE,
   );
 
-  /*
   $node_tabs['sirius_log']['sirius_smf_ea_interest'] = array(
-    'title' => 'Interest',
+    'title' => 'Interest and LD',
     'description' => '',
     'callback' => 'sirius_smf_node_tab_ea_interest',
     'permissions' => array('sirius admin'),
     'weight' => 2,
     'file' => 'sirius_smf.page_ea_interest.inc',
   );
-  */
 
   //
   // Oneoffs
@@ -281,6 +279,76 @@ function sirius_smf_term_tabs() {
 
 function sirius_smf_menu() {
   $items = array();
+
+  $items['sirius/smf/assessment'] = array(
+    'title' => 'SMF Interest and LD',
+    'page callback' => 'sirius_smf_page_assessment_settings',
+    'page arguments' => array(),
+    'access callback' => 'sirius_menu_access_callback',
+    'access arguments' => array(
+      array(
+        'permission' => 'sirius admin',
+      ),
+    ),
+    'type' => MENU_NORMAL_ITEM,
+    'file' => 'sirius_smf.page_assessment.inc',
+  );
+
+  $items['sirius/smf/assessment/settings'] = array(
+    'title' => 'Settings',
+    'page callback' => 'sirius_smf_page_assessment_settings',
+    'page arguments' => array(),
+    'access callback' => 'sirius_menu_access_callback',
+    'access arguments' => array(
+      array(
+        'permission' => 'sirius admin',
+      ),
+    ),
+    'type' => MENU_DEFAULT_LOCAL_TASK,
+    'weight' => 1,
+    'file' => 'sirius_smf.page_assessment.inc',
+  );
+
+  $items['sirius/smf/assessment/rates'] = array(
+    'title' => 'Rates',
+    'page callback' => 'sirius_smf_page_assessment_rates',
+    'page arguments' => array(),
+    'access callback' => 'sirius_menu_access_callback',
+    'access arguments' => array(
+      array(
+        'permission' => 'sirius admin',
+      ),
+    ),
+    'type' => MENU_LOCAL_TASK,
+    'weight' => 2,
+    'file' => 'sirius_smf.page_assessment.inc',
+  );
+
+  $items['sirius/smf/assessment/bulk'] = array(
+    'title' => 'Bulk',
+    'page callback' => 'sirius_smf_page_assessment',
+    'page arguments' => array(),
+    'access callback' => 'sirius_menu_access_callback',
+    'access arguments' => array(
+      array(
+        'permission' => 'sirius admin',
+      ),
+    ),
+    'type' => MENU_LOCAL_TASK,
+    'weight' => 3,
+    'file' => 'sirius_smf.page_assessment.inc',
+  );
+
+  $items['sirius/smf/assessment/purge'] = array(
+    'title' => 'Purge',
+    'page callback' => 'sirius_smf_page_assessment_purge',
+    'page arguments' => array(),
+    'access callback' => 'sirius_smf_page_assessment_purge_access',
+    'access arguments' => array(),
+    'type' => MENU_LOCAL_TASK,
+    'weight' => 4,
+    'file' => 'sirius_smf.page_assessment.inc',
+  );
 
   $items['sirius/smf/views-taxonomy-restrict-by-parent-config'] = array(
     'title' => 'SMF Views Taxonomy Restrict by Parent',
