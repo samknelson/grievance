@@ -276,7 +276,13 @@ function sirius_ledger_service() {
 
 function sirius_ledger_invoice_obj() {
 	sirius_require('sirius_ledger', 'sirius_ledger.invoices.inc');
-	return Sirius_Ledger_Invoices::getInstance();
+
+	// A site-specific module may supply its own invoice class (a subclass of Sirius_Ledger_Invoices)
+	// by implementing hook_sirius_ledger_invoice_class_alter(). With no such module, nothing changes.
+	$class = 'Sirius_Ledger_Invoices';
+	drupal_alter('sirius_ledger_invoice_class', $class);
+	if ($class != 'Sirius_Ledger_Invoices' && !is_subclass_of($class, 'Sirius_Ledger_Invoices')) { $class = 'Sirius_Ledger_Invoices'; }
+	return $class::getInstance();
 }
 
 function sirius_ledger_ms_level_options() {
