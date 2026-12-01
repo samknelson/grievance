@@ -9,8 +9,6 @@ require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledg
 require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.ea.inc';
 require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.accounts.inc';
 require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.payments.inc';
-require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.statement_month.inc';
-require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.payment_category.inc';
 require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.ar.inc';
 require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.invoices.inc';
 require_once DRUPAL_ROOT . '/sites/all/modules/_custom/sirius_ledger/sirius_ledger.balance.inc';
@@ -100,7 +98,6 @@ function sirius_ledger_sirius_config_links_alter(&$links) {
 	$links['ledger']['links']['sirius/config/ledger'] 					= array('title' => 'A/R Settings', 'description' => 'Settings for the A/R accounting system: ledger, dues, payments, charges, etc.');
 	$links['ledger']['links']['sirius/ledger/stripe/config']		= array('title' => 'Stripe Settings', 'description' => 'Settings for using the Stripe payment processor');
 	$links['ledger']['links']['sirius/ledger/stripe/idsearch']		= array('title' => 'Stripe ID Search', 'description' => 'Search for a specific Stripe ID');
-	$links['ledger']['links']['sirius/ledger/statement-month/backfill'] = array('title' => 'Accrual Backfill Queue', 'description' => 'Assign a statement month to each payment that does not have one yet.');
 	$links['ledger']['links']['sirius/ledger/accounts'] = array('title' => 'Accounts', 'description' => 'List of fund / accounts, e.g. Health and Welfare Fund, Employee Strike Fund, etc.');
 }
 
@@ -276,7 +273,13 @@ function sirius_ledger_service() {
 
 function sirius_ledger_invoice_obj() {
 	sirius_require('sirius_ledger', 'sirius_ledger.invoices.inc');
-	return Sirius_Ledger_Invoices::getInstance();
+
+	// A site-specific module may supply its own invoice class (a subclass of Sirius_Ledger_Invoices)
+	// by implementing hook_sirius_ledger_invoice_class_alter(). With no such module, nothing changes.
+	$class = 'Sirius_Ledger_Invoices';
+	drupal_alter('sirius_ledger_invoice_class', $class);
+	if ($class != 'Sirius_Ledger_Invoices' && !is_subclass_of($class, 'Sirius_Ledger_Invoices')) { $class = 'Sirius_Ledger_Invoices'; }
+	return $class::getInstance();
 }
 
 function sirius_ledger_ms_level_options() {
