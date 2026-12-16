@@ -21,6 +21,13 @@ function sirius_ledger_node_tab_account_ar_export_form($form, &$form_state, $acc
 		'#default_value' => $year_now - 1,
 	);
 
+	$form['this_account_only'] = array(
+		'#type' => 'checkbox',
+		'#title' => t('Only this account'),
+		'#description' => t('Leave unchecked to export every account, as before.'),
+		'#default_value' => FALSE,
+	);
+
 	$form['submit'] = array(
 		'#type' => 'submit',
 		'#value' => t('Submit'),
@@ -33,21 +40,13 @@ function sirius_ledger_node_tab_account_ar_export_form_submit($form, &$form_stat
 	$account_nid = $form_state['account_nid'];
 	$year = $form_state['values']['year'];
 
-	// First second of the year (Jan 1, 00:00:00)
-	$ledger_ts_min = mktime(0, 0, 0, 1, 1, $year);
+	// Historically this export has always covered every account (the account filter was
+	// never applied), and staff rely on that. "Only this account" narrows it on request.
+	$filter_account = NULL;
+	if ($form_state['values']['this_account_only']) { $filter_account = $account_nid; }
 
-	// Last second of the year (Dec 31, 23:59:59)
-	$ledger_ts_max = mktime(23, 59, 59, 12, 31, $year);
-
-	$stmt = sirius_ledger_ar_fetch(
-		array(
-			'ledger_account' => $account_node->nid, 
-			'limit' => 1000000000,
-			'ledger_ts_min' => $ledger_ts_min,
-			'ledger_ts_max' => $ledger_ts_max,
-			'return' => 'stmt',
-		)
-	);
+	// A full year can be hundreds of thousands of rows; don't let the PHP time limit cut the download off.
+	drupal_set_time_limit(0);
 
 	$header = array(
 		'account' => 'Account',
@@ -60,7 +59,6 @@ function sirius_ledger_node_tab_account_ar_export_form_submit($form, &$form_stat
 		'payment_received' => 'Payment Received',
 		'payment_posted' => 'Payment Posted',
 	);
-	$keys = array_keys($header);
 
 	$fp = fopen('php://output', 'w');
 	$filename = "ar_export_$year.csv";
@@ -68,30 +66,81 @@ function sirius_ledger_node_tab_account_ar_export_form_submit($form, &$form_stat
 	drupal_add_http_header('Content-Disposition', 'attachment;filename=' . $filename);
 	fputcsv($fp, array_values($header));
 
-	while ($entry = $stmt->fetchAssoc()) {
-		$row = array();
+	// Work one month at a time, newest first (same order as before), so only one
+	// month of rows is ever held in memory.
+	for ($month = 12; $month >= 1; --$month) {
+		$ledger_ts_min = mktime(0, 0, 0, $month, 1, $year);
+		$ledger_ts_max = mktime(0, 0, 0, $month + 1, 1, $year) - 1;
 
-		if ($header['account']) { $row[] = $entry['account_title']; }
-		if ($header['id']) { $row[] = $entry['ledger_id']; }
-		if ($header['date']) { $row[] = date('m/d/Y h:i A', $entry['ledger_ts']); }
-		if ($header['amount']) { $row[] = round(-1 * $entry['ledger_amount'], 2); }
-		if ($header['participant']) { $row[] = $entry['participant_title']; }
-		if ($header['reference']) { $row[] = $entry['reference_title']; }
-		if ($header['memo']) { $row[] = $entry['ledger_memo']; }
+		$stmt = sirius_ledger_ar_fetch(
+			array(
+				'ledger_account' => $filter_account,
+				'limit' => 1000000000,
+				'ledger_ts_min' => $ledger_ts_min,
+				'ledger_ts_max' => $ledger_ts_max,
+				'return' => 'stmt',
+			)
+		);
+		$entries = $stmt->fetchAll(PDO::FETCH_ASSOC);
+		if (!$entries) { continue; }
 
-		$node = node_load($entry['ledger_reference']);
-		if ($node && ($node->type == 'sirius_payment')) { 
-			$row[] = $node->field_sirius_datetime_created['und'][0]['value'];
-			$row[] = $node->field_sirius_datetime['und'][0]['value'];
-		} else {
-			$row[] = '';
-			$row[] = '';
+		$ref_nids = array();
+		foreach ($entries as $entry) {
+			if ($entry['ledger_reference']) { $ref_nids[$entry['ledger_reference']] = TRUE; }
+		}
+		$payment_dates = sirius_ledger_node_tab_account_ar_export_payment_dates(array_keys($ref_nids));
+
+		foreach ($entries as $entry) {
+			$row = array();
+			$row[] = $entry['account_title'];
+			$row[] = $entry['ledger_id'];
+			$row[] = date('m/d/Y h:i A', $entry['ledger_ts']);
+			$row[] = round(-1 * $entry['ledger_amount'], 2);
+			$row[] = $entry['participant_title'];
+			$row[] = $entry['reference_title'];
+			$row[] = $entry['ledger_memo'];
+
+			$ref_nid = $entry['ledger_reference'];
+			if ($ref_nid && isset($payment_dates[$ref_nid])) {
+				$row[] = $payment_dates[$ref_nid]['received'];
+				$row[] = $payment_dates[$ref_nid]['posted'];
+			} else {
+				$row[] = '';
+				$row[] = '';
+			}
+
+			fputcsv($fp, $row);
 		}
 
-		fputcsv($fp, $row);
+		unset($entries, $ref_nids, $payment_dates);
+		flush();
 	}
 
 	fclose($fp);
 	exit();
-	return 'Boo';
+}
+
+/**
+ * Payment received / posted dates for the sirius_payment nodes among $nids, read
+ * straight from the field tables in batches. This replaces a node_load() per row,
+ * which kept every node in Drupal's static cache and ran out of memory.
+ * Returns array(nid => array('received' => ..., 'posted' => ...)) for payments only.
+ */
+function sirius_ledger_node_tab_account_ar_export_payment_dates($nids) {
+	$result = array();
+	foreach (array_chunk($nids, 1000) as $chunk) {
+		$sql = "select node.nid, ";
+		$sql .= "field_data_field_sirius_datetime_created.field_sirius_datetime_created_value as received, ";
+		$sql .= "field_data_field_sirius_datetime.field_sirius_datetime_value as posted ";
+		$sql .= "from node ";
+		$sql .= "left join field_data_field_sirius_datetime_created on field_data_field_sirius_datetime_created.entity_type = 'node' and field_data_field_sirius_datetime_created.entity_id = node.nid and field_data_field_sirius_datetime_created.delta = 0 ";
+		$sql .= "left join field_data_field_sirius_datetime on field_data_field_sirius_datetime.entity_type = 'node' and field_data_field_sirius_datetime.entity_id = node.nid and field_data_field_sirius_datetime.delta = 0 ";
+		$sql .= "where node.nid in (:nids) ";
+		$sql .= "and node.type = 'sirius_payment' ";
+		$stmt = sirius_sql_query($sql, array(':nids' => $chunk));
+		while ($hr = $stmt->fetchAssoc()) {
+			$result[$hr['nid']] = array('received' => $hr['received'], 'posted' => $hr['posted']);
+		}
+	}
+	return $result;
 }
