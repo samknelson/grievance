@@ -1,0 +1,818 @@
+<?php
+
+/**
+ * Worker merge.
+ *
+ * Merges a duplicate ("from") worker into the worker being kept. Everything
+ * that points at the from worker, or at the from worker's contact, is
+ * re-pointed at the kept worker / kept contact. The from worker (and, if
+ * nothing references it any more, the from contact) is then deleted, with a
+ * full JSON copy kept in a log entry.
+ *
+ * Entry points:
+ *   sirius_worker_merge_inventory($worker_nid, $from_worker_nid)
+ *     Read-only. Returns what would move, blockers ("errors") and things a
+ *     person should look at first ("warnings"). Used by the wizard's preview
+ *     step and by test mode.
+ *   sirius_worker_merge($worker_nid, $from_worker_nid, $options)
+ *     Does the merge in a single database transaction. Returns
+ *     array('success' => bool, 'msg' => string). Progress is written to the
+ *     minilog.
+ *   sirius_worker_merge_cli($worker_nid, $from_worker_nid, $mode)
+ *     For drush:
+ *       drush --user=1 php-eval "sirius_worker_merge_cli(KEEP_NID, FROM_NID, 'test');"
+ *       drush --user=1 php-eval "sirius_worker_merge_cli(KEEP_NID, FROM_NID, 'live');"
+ *
+ * The UI is the merge wizard (sirius_worker.merge_wizard.inc).
+ */
+
+/**
+ * Every node-reference field stored in SQL. Node IDs are unique across
+ * bundles, so any row in these tables whose target is the from worker's nid
+ * (or the from contact's nid) really does point at that node, whichever field
+ * it is. Discovering them here means fields added later are covered too.
+ */
+
+function sirius_worker_merge_ref_fields() {
+	$result = &drupal_static(__FUNCTION__);
+	if (isset($result)) { return $result; }
+
+	$result = array();
+	foreach (field_info_fields() as $field_name => $field) {
+		if ($field['storage']['type'] != 'field_sql_storage') { continue; }
+		if ($field['type'] == 'entityreference' && $field['settings']['target_type'] == 'node') {
+			$column = $field_name . '_target_id';
+		} else if ($field['type'] == 'node_reference') {
+			$column = $field_name . '_nid';
+		} else {
+			continue;
+		}
+		$result[$field_name] = array(
+			'data' => _field_sql_storage_tablename($field),
+			'revision' => _field_sql_storage_revision_tablename($field),
+			'column' => $column,
+		);
+	}
+	ksort($result);
+	return $result;
+}
+
+/**
+ * Custom (non-field) tables that store worker or contact nids or worker IDs.
+ * 'key' is what the column holds:
+ *   worker_nid  - the worker's node ID
+ *   contact_nid - the contact's node ID
+ *   edls_id     - 'I' . the worker's Sirius ID
+ * 'action' is what happens to the from worker's rows:
+ *   repoint        - update to the kept worker; the table has no unique key on it
+ *   repoint_ignore - update where that doesn't break a unique key; rows that
+ *                    would collide are reported and left alone
+ *   repoint_dedupe - as repoint_ignore, but colliding rows are exact
+ *                    duplicates of a row the kept worker already has, so they
+ *                    are deleted
+ *   cache          - a cache; the from worker's rows are deleted and the kept
+ *                    worker's are rebuilt where a rebuild function exists
+ */
+
+function sirius_worker_merge_custom_tables() {
+	return array(
+		'sirius_ledger_ar.ledger_participant' => array(
+			'table' => 'sirius_ledger_ar', 'column' => 'ledger_participant', 'key' => 'contact_nid', 'action' => 'repoint',
+			'label' => 'Ledger (A/R) entries',
+		),
+		'sirius_trust_wb_scan_changelog.subscriber_worker_nid' => array(
+			'table' => 'sirius_trust_wb_scan_changelog', 'column' => 'subscriber_worker_nid', 'key' => 'worker_nid', 'action' => 'repoint',
+			'label' => 'Benefit scan change log (as subscriber)',
+		),
+		'sirius_trust_wb_scan_changelog.dependent_worker_nid' => array(
+			'table' => 'sirius_trust_wb_scan_changelog', 'column' => 'dependent_worker_nid', 'key' => 'worker_nid', 'action' => 'repoint',
+			'label' => 'Benefit scan change log (as dependent)',
+		),
+		'sirius_sched.entity_nid' => array(
+			'table' => 'sirius_sched', 'column' => 'entity_nid', 'key' => 'worker_nid', 'action' => 'repoint_dedupe',
+			'label' => 'Schedule entries',
+		),
+		'sirius_sched.handler_nid' => array(
+			'table' => 'sirius_sched', 'column' => 'handler_nid', 'key' => 'worker_nid', 'action' => 'repoint_dedupe',
+			'label' => 'Schedule entries (as handler)',
+		),
+		'sirius_edls_assignments.worker_id' => array(
+			'table' => 'sirius_edls_assignments', 'column' => 'worker_id', 'key' => 'edls_id', 'action' => 'repoint_ignore',
+			'label' => 'EDLS assignments',
+		),
+		'sirius_edls_notifications.worker_id' => array(
+			'table' => 'sirius_edls_notifications', 'column' => 'worker_id', 'key' => 'edls_id', 'action' => 'repoint_ignore',
+			'label' => 'EDLS notifications',
+		),
+		'sirius_hours_cache.worker_nid' => array(
+			'table' => 'sirius_hours_cache', 'column' => 'worker_nid', 'key' => 'worker_nid', 'action' => 'cache',
+			'label' => 'Hours cache (rebuilt)',
+		),
+		'sirius_dispatch_elig_cache.worker_nid' => array(
+			'table' => 'sirius_dispatch_elig_cache', 'column' => 'worker_nid', 'key' => 'worker_nid', 'action' => 'cache',
+			'label' => 'Dispatch eligibility cache (cleared)',
+		),
+	);
+}
+
+function sirius_worker_merge_keys($worker_node, $contact_nid) {
+	$sirius_id = $worker_node->field_sirius_id['und'][0]['value'];
+	return array(
+		'worker_nid' => $worker_node->nid,
+		'contact_nid' => $contact_nid,
+		'edls_id' => ($sirius_id ? 'I' . $sirius_id : NULL),
+	);
+}
+
+/**
+ * Read-only: what would a merge of $from_worker_nid into $worker_nid do?
+ */
+
+function sirius_worker_merge_inventory($worker_nid, $from_worker_nid) {
+	$inv = array(
+		'worker_nid' => $worker_nid,
+		'from_worker_nid' => $from_worker_nid,
+		'errors' => array(),
+		'warnings' => array(),
+		'notices' => array(),
+		'items' => array(),
+		'collisions' => array(),
+		'payperiod_drops' => array(),
+		'wym_drops' => array(),
+	);
+
+	// //////////////////////////////////////////////////
+	// Basic checks
+	// //////////////////////////////////////////////////
+
+	$worker_node = $worker_nid ? node_load($worker_nid, NULL, TRUE) : NULL;
+	$from_worker_node = $from_worker_nid ? node_load($from_worker_nid, NULL, TRUE) : NULL;
+
+	if (!$worker_node) { $inv['errors'][] = t('The worker to keep (#@nid) was not found.', array('@nid' => $worker_nid)); }
+	else if ($worker_node->type != 'sirius_worker') { $inv['errors'][] = t('Node #@nid (the one to keep) is not a worker.', array('@nid' => $worker_nid)); }
+	if (!$from_worker_node) { $inv['errors'][] = t('The worker to merge away (#@nid) was not found.', array('@nid' => $from_worker_nid)); }
+	else if ($from_worker_node->type != 'sirius_worker') { $inv['errors'][] = t('Node #@nid (the one to merge away) is not a worker.', array('@nid' => $from_worker_nid)); }
+	if ($inv['errors']) { return sirius_worker_merge_inventory_finish($inv); }
+
+	if ($worker_nid == $from_worker_nid) {
+		$inv['errors'][] = t('A worker cannot be merged with themself.');
+		return sirius_worker_merge_inventory_finish($inv);
+	}
+
+	$domain_nid = $worker_node->field_sirius_domain['und'][0]['target_id'];
+	$from_domain_nid = $from_worker_node->field_sirius_domain['und'][0]['target_id'];
+	if ($domain_nid != $from_domain_nid) {
+		$inv['errors'][] = t('The two workers are in different domains.');
+		return sirius_worker_merge_inventory_finish($inv);
+	}
+
+	$contact_nid = $worker_node->field_sirius_contact['und'][0]['target_id'];
+	$from_contact_nid = $from_worker_node->field_sirius_contact['und'][0]['target_id'];
+	if ($contact_nid && $from_contact_nid && $contact_nid == $from_contact_nid) {
+		// Shared contact: nothing to re-point on the contact side.
+		$from_contact_nid = NULL;
+	}
+	if ($from_contact_nid && !$contact_nid) {
+		$inv['errors'][] = t('The worker to keep has no contact record, but the worker to merge away does. Fix the kept worker\'s contact first.');
+	}
+	$inv['contact_nid'] = $contact_nid;
+	$inv['from_contact_nid'] = $from_contact_nid;
+
+	$from_keys = sirius_worker_merge_keys($from_worker_node, $from_contact_nid);
+	$keys = sirius_worker_merge_keys($worker_node, $contact_nid);
+
+	// //////////////////////////////////////////////////
+	// What moves: field references
+	// //////////////////////////////////////////////////
+
+	$bundle_names = node_type_get_names();
+	$targets = array('worker' => $from_worker_nid);
+	if ($from_contact_nid) { $targets['contact'] = $from_contact_nid; }
+
+	foreach (sirius_worker_merge_ref_fields() as $field_name => $field) {
+		foreach ($targets as $target_type => $target_nid) {
+			$sql = "select entity_type, bundle, count(*) as c from {" . $field['data'] . "} ";
+			$sql .= "where " . $field['column'] . " = :nid and deleted = 0 ";
+			$sql .= "group by entity_type, bundle ";
+			$stmt = db_query($sql, array(':nid' => $target_nid));
+			while ($hr = $stmt->fetchAssoc()) {
+				// Logins are handled separately (the old one is disabled), so they are not "moved".
+				if ($hr['entity_type'] == 'user' && $target_type == 'worker') { continue; }
+				// The from worker's own link to its contact is not "moved"; the node is deleted.
+				if ($hr['entity_type'] == 'node' && $hr['bundle'] == 'sirius_worker' && $field_name == 'field_sirius_contact' && $target_type == 'contact') {
+					$self = db_query("select count(*) from {" . $field['data'] . "} where entity_type = 'node' and entity_id = :nid and " . $field['column'] . " = :target and deleted = 0", array(':nid' => $from_worker_nid, ':target' => $target_nid))->fetchField();
+					$hr['c'] -= $self;
+					if ($hr['c'] <= 0) { continue; }
+				}
+				$bundle_label = ($hr['entity_type'] == 'node' && $bundle_names[$hr['bundle']]) ? $bundle_names[$hr['bundle']] : $hr['entity_type'] . ':' . $hr['bundle'];
+				$inv['items']["field:$field_name:$target_type:$hr[entity_type]:$hr[bundle]"] = array(
+					'label' => "$bundle_label ($field_name)",
+					'points_at' => $target_type,
+					'count' => (int) $hr['c'],
+				);
+			}
+		}
+	}
+
+	// //////////////////////////////////////////////////
+	// What moves: custom tables
+	// //////////////////////////////////////////////////
+
+	foreach (sirius_worker_merge_custom_tables() as $key => $spec) {
+		if (!db_table_exists($spec['table'])) { continue; }
+		$from_value = $from_keys[$spec['key']];
+		if (!$from_value) { continue; }
+		// Shared value (for example, both workers have the same Sirius ID): nothing moves.
+		if ($from_value == $keys[$spec['key']]) { continue; }
+		$count = db_query("select count(*) from {" . $spec['table'] . "} where " . $spec['column'] . " = :v", array(':v' => $from_value))->fetchField();
+		if (!$count) { continue; }
+		$inv['items']["table:$key"] = array(
+			'label' => $spec['label'] . " ($key)",
+			'points_at' => ($spec['key'] == 'contact_nid' ? 'contact' : 'worker'),
+			'count' => (int) $count,
+		);
+
+		if ($spec['action'] == 'repoint_ignore' || $spec['action'] == 'repoint_dedupe') {
+			if (!$keys[$spec['key']]) {
+				$inv['errors'][] = t('@label: the worker to keep has no Sirius ID, so these rows cannot be moved.', array('@label' => $spec['label']));
+				continue;
+			}
+			$collisions = sirius_worker_merge_table_collisions($spec, $from_value, $keys[$spec['key']]);
+			if ($collisions) {
+				$inv['collisions'][$key] = $collisions;
+				if ($spec['action'] == 'repoint_ignore') {
+					$inv['warnings'][] = t('@label: @count row(s) clash with rows the kept worker already has (for example, both were assigned on the same day). Those rows will be left on the old ID and need fixing by hand.', array('@label' => $spec['label'], '@count' => $collisions));
+				}
+			}
+		}
+	}
+
+	// //////////////////////////////////////////////////
+	// Problems a person needs to look at
+	// //////////////////////////////////////////////////
+
+	sirius_worker_merge_check_relationships($inv, $contact_nid, $from_contact_nid);
+	sirius_worker_merge_check_benefits($inv, $worker_nid, $from_worker_nid);
+	sirius_worker_merge_check_payperiods($inv, $worker_nid, $from_worker_nid);
+	sirius_worker_merge_check_worker_months($inv, $worker_nid, $from_worker_nid);
+	sirius_worker_merge_check_identity($inv, $worker_node, $from_worker_node);
+
+	return sirius_worker_merge_inventory_finish($inv);
+}
+
+/**
+ * Fingerprint the inventory, so the merge can refuse to run if anything
+ * changed between the preview and the click.
+ */
+
+function sirius_worker_merge_inventory_finish($inv) {
+	$fp = array($inv['worker_nid'], $inv['from_worker_nid'], $inv['errors'], $inv['warnings'], $inv['notices'], $inv['items'], $inv['collisions'], array_keys((array) $inv['payperiod_drops']), array_keys((array) $inv['wym_drops']));
+	$inv['fingerprint'] = md5(json_encode($fp));
+	return $inv;
+}
+
+/**
+ * How many of the from worker's rows in a uniquely-keyed table would clash
+ * with the kept worker's rows?
+ */
+
+function sirius_worker_merge_table_collisions($spec, $from_value, $to_value) {
+	$table = $spec['table'];
+	$col = $spec['column'];
+	if ($table == 'sirius_edls_assignments') {
+		$match = "a.assignment_date = b.assignment_date";
+	} else if ($table == 'sirius_edls_notifications') {
+		$match = "a.employer_nid = b.employer_nid and a.assignment_date = b.assignment_date";
+	} else if ($table == 'sirius_sched') {
+		$other = ($col == 'entity_nid' ? 'handler_nid' : 'entity_nid');
+		$match = "a.$other <=> b.$other and a.start_ts <=> b.start_ts and a.end_ts <=> b.end_ts and a.type <=> b.type";
+	} else {
+		return 0;
+	}
+	$sql = "select count(*) from {" . $table . "} a join {" . $table . "} b on $match ";
+	$sql .= "where a.$col = :from and b.$col = :to";
+	return (int) db_query($sql, array(':from' => $from_value, ':to' => $to_value))->fetchField();
+}
+
+/**
+ * Relationships between the two contacts would become a contact related to
+ * itself. Those are a blocker: delete or fix them first.
+ */
+
+function sirius_worker_merge_check_relationships(&$inv, $contact_nid, $from_contact_nid) {
+	if (!$contact_nid || !$from_contact_nid) { return; }
+
+	$sql = "select a.entity_id from {field_data_field_sirius_contact} a ";
+	$sql .= "join {field_data_field_sirius_contact_alt} b on b.entity_type = 'node' and b.entity_id = a.entity_id and b.deleted = 0 ";
+	$sql .= "where a.entity_type = 'node' and a.bundle = 'sirius_contact_relationship' and a.deleted = 0 ";
+	$sql .= "and ((a.field_sirius_contact_target_id = :c1 and b.field_sirius_contact_alt_target_id = :c2) ";
+	$sql .= "  or (a.field_sirius_contact_target_id = :c2 and b.field_sirius_contact_alt_target_id = :c1)) ";
+	$stmt = db_query($sql, array(':c1' => $contact_nid, ':c2' => $from_contact_nid));
+	$nids = $stmt->fetchCol();
+	if ($nids) {
+		$links = array();
+		foreach ($nids as $nid) { $links[] = l("#$nid", "node/$nid"); }
+		$inv['errors'][] = t('The two workers have a relationship to each other (@links). After a merge that would be a person related to themself. Delete or end those relationships first.', array('@links' => implode(', ', $links)));
+	}
+}
+
+/**
+ * Worker benefits: a benefit where one worker is the dependent and the other
+ * is the subscriber would become "covered as their own dependent" (blocker).
+ * The same benefit on both records for overlapping dates would be a
+ * duplicate (warning).
+ */
+
+function sirius_worker_merge_check_benefits(&$inv, $worker_nid, $from_worker_nid) {
+	if (!db_table_exists('field_data_field_sirius_trust_subscriber')) { return; }
+
+	$sql = "select w.entity_id as wb_nid, w.field_sirius_worker_target_id as worker_nid, ";
+	$sql .= "s.field_sirius_trust_subscriber_target_id as subscriber_nid, ";
+	$sql .= "b.field_sirius_trust_benefit_target_id as benefit_nid, ";
+	$sql .= "ds.field_sirius_date_start_value as date_start, de.field_sirius_date_end_value as date_end ";
+	$sql .= "from {field_data_field_sirius_worker} w ";
+	$sql .= "left join {field_data_field_sirius_trust_subscriber} s on s.entity_type = 'node' and s.entity_id = w.entity_id and s.deleted = 0 ";
+	$sql .= "left join {field_data_field_sirius_trust_benefit} b on b.entity_type = 'node' and b.entity_id = w.entity_id and b.deleted = 0 ";
+	$sql .= "left join {field_data_field_sirius_date_start} ds on ds.entity_type = 'node' and ds.entity_id = w.entity_id and ds.deleted = 0 ";
+	$sql .= "left join {field_data_field_sirius_date_end} de on de.entity_type = 'node' and de.entity_id = w.entity_id and de.deleted = 0 ";
+	$sql .= "where w.entity_type = 'node' and w.bundle = 'sirius_trust_worker_benefit' and w.deleted = 0 ";
+	$sql .= "and w.field_sirius_worker_target_id in (:nids) ";
+	$stmt = db_query($sql, array(':nids' => array($worker_nid, $from_worker_nid)));
+
+	$by_worker = array();
+	$self = array();
+	while ($hr = $stmt->fetchAssoc()) {
+		$by_worker[$hr['worker_nid']][] = $hr;
+		if ($hr['subscriber_nid'] && $hr['subscriber_nid'] != $hr['worker_nid'] &&
+				in_array($hr['subscriber_nid'], array($worker_nid, $from_worker_nid))) {
+			$self[] = l('#' . $hr['wb_nid'], 'node/' . $hr['wb_nid']);
+		}
+	}
+	if ($self) {
+		$inv['errors'][] = t('One worker is covered as the other\'s dependent (@links). After a merge they would be their own dependent. End or delete those benefits first.', array('@links' => implode(', ', $self)));
+	}
+
+	$overlaps = array();
+	foreach ((array) $by_worker[$from_worker_nid] as $a) {
+		foreach ((array) $by_worker[$worker_nid] as $b) {
+			if (!$a['benefit_nid'] || $a['benefit_nid'] != $b['benefit_nid']) { continue; }
+			if (!sirius_worker_merge_dates_overlap($a['date_start'], $a['date_end'], $b['date_start'], $b['date_end'])) { continue; }
+			$overlaps[] = l('#' . $a['wb_nid'], 'node/' . $a['wb_nid']) . ' / ' . l('#' . $b['wb_nid'], 'node/' . $b['wb_nid']);
+		}
+	}
+	if ($overlaps) {
+		$inv['warnings'][] = t('Both workers have the same benefit for overlapping dates (@links). After the merge the kept worker will have both. Consider ending or deleting one of each pair first.', array('@links' => implode('; ', $overlaps)));
+	}
+}
+
+function sirius_worker_merge_dates_overlap($a_start, $a_end, $b_start, $b_end) {
+	$a_start = $a_start ? substr($a_start, 0, 10) : '0000-00-00';
+	$b_start = $b_start ? substr($b_start, 0, 10) : '0000-00-00';
+	$a_end = $a_end ? substr($a_end, 0, 10) : '9999-12-31';
+	$b_end = $b_end ? substr($b_end, 0, 10) : '9999-12-31';
+	return ($a_start <= $b_end) && ($b_start <= $a_end);
+}
+
+/**
+ * Hours. Pay periods are one per worker, employer and month. Where both
+ * workers have one for the same employer and month (Mitchell's rules,
+ * 2026-12-03):
+ *   - same total hours          -> drop the merged-away worker's pay period
+ *   - one is 0, the other isn't -> drop the one with 0 hours (either side)
+ *   - both non-zero, different  -> block until someone fixes it by hand
+ * Different employers in the same month are not a clash; both are kept.
+ * The pay periods to drop are listed in $inv['payperiod_drops'] and deleted
+ * by the merge before anything is re-pointed.
+ */
+
+function sirius_worker_merge_payperiod_total($pp_nid) {
+	$json_value = db_query("select field_sirius_json_value from {field_data_field_sirius_json} where entity_type = 'node' and entity_id = :nid and deleted = 0", array(':nid' => $pp_nid))->fetchField();
+	$json = json_decode($json_value, TRUE);
+	$total = $json['totals']['hours']['total'];
+	return is_numeric($total) ? round((float) $total, 2) : 0.0;
+}
+
+function sirius_worker_merge_check_payperiods(&$inv, $worker_nid, $from_worker_nid) {
+	$inv['payperiod_drops'] = array();
+
+	$sql = "select w.field_sirius_worker_target_id as worker_nid, w.entity_id as pp_nid, ";
+	$sql .= "s.field_grievance_shop_target_id as employer_nid, left(d.field_sirius_date_start_value, 7) as ym ";
+	$sql .= "from {field_data_field_sirius_worker} w ";
+	$sql .= "left join {field_data_field_grievance_shop} s on s.entity_type = 'node' and s.entity_id = w.entity_id and s.deleted = 0 ";
+	$sql .= "left join {field_data_field_sirius_date_start} d on d.entity_type = 'node' and d.entity_id = w.entity_id and d.deleted = 0 ";
+	$sql .= "where w.entity_type = 'node' and w.bundle = 'sirius_payperiod' and w.deleted = 0 ";
+	$sql .= "and w.field_sirius_worker_target_id in (:nids) ";
+	$sql .= "order by ym, employer_nid ";
+	$stmt = db_query($sql, array(':nids' => array($worker_nid, $from_worker_nid)));
+	$seen = array();
+	while ($hr = $stmt->fetchAssoc()) {
+		$seen["$hr[employer_nid]|$hr[ym]"][$hr['worker_nid']][] = $hr['pp_nid'];
+	}
+
+	$conflicts = array();
+	$drops = array();
+	foreach ($seen as $key => $by_worker) {
+		if (!$by_worker[$worker_nid] || !$by_worker[$from_worker_nid]) { continue; }
+		list($employer_nid, $ym) = explode('|', $key);
+		$employer_name = $employer_nid ? sirius_node_title($employer_nid) : t('no employer');
+		$label = "$ym, $employer_name";
+
+		if (count($by_worker[$worker_nid]) > 1 || count($by_worker[$from_worker_nid]) > 1) {
+			$conflicts[] = t('@label: one of the workers already has more than one pay period for this month', array('@label' => $label));
+			continue;
+		}
+
+		$keep_pp = $by_worker[$worker_nid][0];
+		$from_pp = $by_worker[$from_worker_nid][0];
+		$keep_hours = sirius_worker_merge_payperiod_total($keep_pp);
+		$from_hours = sirius_worker_merge_payperiod_total($from_pp);
+
+		if ($keep_hours == $from_hours) {
+			$drops[$from_pp] = t('@label: both have @h hours, so the merged-away worker\'s copy (#@nid) is dropped', array('@label' => $label, '@h' => $from_hours, '@nid' => $from_pp));
+		} else if ($from_hours == 0) {
+			$drops[$from_pp] = t('@label: the merged-away worker has 0 hours (#@nid), dropped; the kept worker\'s @h hours stay', array('@label' => $label, '@nid' => $from_pp, '@h' => $keep_hours));
+		} else if ($keep_hours == 0) {
+			$drops[$keep_pp] = t('@label: the kept worker has 0 hours (#@nid), dropped; the merged-away worker\'s @h hours move over', array('@label' => $label, '@nid' => $keep_pp, '@h' => $from_hours));
+		} else {
+			$conflicts[] = t('@label: kept worker has @a hours (@link_a), merged-away worker has @b hours (@link_b)', array(
+				'@label' => $label, '@a' => $keep_hours, '@b' => $from_hours,
+				'@link_a' => l("#$keep_pp", "node/$keep_pp"), '@link_b' => l("#$from_pp", "node/$from_pp"),
+			));
+		}
+	}
+
+	if ($conflicts) {
+		$inv['errors'][] = t('Both workers have different, non-zero hours for the same employer and month. Fix these pay periods by hand first: @list', array('@list' => implode('; ', $conflicts)));
+	}
+	if ($drops) {
+		$inv['payperiod_drops'] = $drops;
+		$inv['notices'][] = t('Duplicate pay periods that will be deleted (copies kept in the merge log): @list', array('@list' => implode('; ', $drops)));
+	}
+}
+
+/**
+ * SMF worker months: one per worker per month, and code that reads them takes
+ * the first one it finds. Where both workers have a month, the kept worker's
+ * record stays and the merged-away worker's copy is dropped (Mitchell's
+ * ruling, 2026-12-03). Months only the merged-away worker has move over.
+ * The records to drop are listed in $inv['wym_drops'].
+ */
+
+function sirius_worker_merge_check_worker_months(&$inv, $worker_nid, $from_worker_nid) {
+	$inv['wym_drops'] = array();
+
+	$sql = "select w.field_sirius_worker_target_id as worker_nid, w.entity_id as wym_nid, left(d.field_sirius_date_start_value, 7) as ym ";
+	$sql .= "from {field_data_field_sirius_worker} w ";
+	$sql .= "join {field_data_field_sirius_date_start} d on d.entity_type = 'node' and d.entity_id = w.entity_id and d.deleted = 0 ";
+	$sql .= "where w.entity_type = 'node' and w.bundle = 'smf_worker_month' and w.deleted = 0 ";
+	$sql .= "and w.field_sirius_worker_target_id in (:nids) ";
+	$sql .= "order by ym ";
+	$stmt = db_query($sql, array(':nids' => array($worker_nid, $from_worker_nid)));
+	$by_month = array();
+	while ($hr = $stmt->fetchAssoc()) {
+		$by_month[$hr['ym']][$hr['worker_nid']][] = $hr['wym_nid'];
+	}
+
+	$months = array();
+	foreach ($by_month as $ym => $by_worker) {
+		if (!$by_worker[$worker_nid] || !$by_worker[$from_worker_nid]) { continue; }
+		$months[] = $ym;
+		foreach ($by_worker[$from_worker_nid] as $wym_nid) { $inv['wym_drops'][$wym_nid] = $ym; }
+	}
+	if ($months) {
+		$inv['notices'][] = t('Both workers have an SMF worker month record for @count month(s) (@months). The kept worker\'s records stay; the merged-away worker\'s copies for those months are deleted (copies kept in the merge log).', array('@count' => count($months), '@months' => implode(', ', $months)));
+	}
+}
+
+/**
+ * Identity and login differences, so nobody merges two different people.
+ */
+
+function sirius_worker_merge_check_identity(&$inv, $worker_node, $from_worker_node) {
+	$ssn = preg_replace('/[^0-9]/', '', $worker_node->field_sirius_ssn['und'][0]['value']);
+	$from_ssn = preg_replace('/[^0-9]/', '', $from_worker_node->field_sirius_ssn['und'][0]['value']);
+	if ($ssn && $from_ssn && $ssn != $from_ssn) {
+		$inv['warnings'][] = t('The two workers have different SSNs. Make sure they really are the same person.');
+	}
+
+	$dob = substr($worker_node->field_sirius_dob['und'][0]['value'], 0, 10);
+	$from_dob = substr($from_worker_node->field_sirius_dob['und'][0]['value'], 0, 10);
+	if ($dob && $from_dob && $dob != $from_dob) {
+		$inv['warnings'][] = t('The two workers have different dates of birth.');
+	}
+
+	$from_user = sirius_worker_get_user($from_worker_node->nid);
+	if ($from_user) {
+		$user = sirius_worker_get_user($worker_node->nid);
+		if ($user) {
+			$inv['notices'][] = t('Both workers have a login. The login of the worker being merged away (@name) will be disabled.', array('@name' => $from_user->name));
+		} else {
+			$inv['warnings'][] = t('Only the worker being merged away has a login (@name). It will be disabled, so the kept worker will have no login until one is created.', array('@name' => $from_user->name));
+		}
+	}
+
+	$from_sirius_id = $from_worker_node->field_sirius_id['und'][0]['value'];
+	if ($from_sirius_id && $from_sirius_id != $worker_node->field_sirius_id['und'][0]['value']) {
+		$inv['notices'][] = t('Sirius ID @id (the worker being merged away) will stop existing. Anything outside Sirius that uses that ID, including the S2 nightly sync, needs to know about the merge.', array('@id' => $from_sirius_id));
+	}
+}
+
+/**
+ * Do the merge.
+ *
+ * $options:
+ *   'fingerprint' - if set, refuse to run unless the inventory still matches.
+ *   'allow_warnings' - must be TRUE if the inventory has warnings.
+ */
+
+function sirius_worker_merge($worker_nid, $from_worker_nid, $options = array()) {
+	if (!isset($options['allow_warnings'])) { $options['allow_warnings'] = FALSE; }
+
+	if (!lock_acquire('sirius_worker_merge', 900)) {
+		return array('success' => FALSE, 'msg' => t('Another merge is running. Try again in a few minutes.'));
+	}
+
+	try {
+		$result = sirius_worker_merge_locked($worker_nid, $from_worker_nid, $options);
+	} catch (Exception $e) {
+		// The database was rolled back, but objects cached in memory during the
+		// attempt (users, nodes) were not. Drop them.
+		entity_get_controller('node')->resetCache();
+		entity_get_controller('user')->resetCache();
+		watchdog_exception('sirius_worker_merge', $e);
+		sirius_minilog('Merge failed and was rolled back: ' . $e->getMessage(), 'error');
+		$result = array('success' => FALSE, 'msg' => t('Merge failed and nothing was changed: @msg', array('@msg' => $e->getMessage())));
+	}
+
+	lock_release('sirius_worker_merge');
+	return $result;
+}
+
+function sirius_worker_merge_locked($worker_nid, $from_worker_nid, $options) {
+	$inv = sirius_worker_merge_inventory($worker_nid, $from_worker_nid);
+	if ($inv['errors']) {
+		foreach ($inv['errors'] as $error) { sirius_minilog(strip_tags($error), 'error'); }
+		return array('success' => FALSE, 'msg' => t('The merge is blocked: @msg', array('@msg' => strip_tags($inv['errors'][0]))));
+	}
+	if ($options['fingerprint'] && $options['fingerprint'] != $inv['fingerprint']) {
+		sirius_minilog('The records changed since the preview.', 'error');
+		return array('success' => FALSE, 'msg' => t('The records changed since the preview. Review the preview again before merging.'));
+	}
+	if ($inv['warnings'] && !$options['allow_warnings']) {
+		return array('success' => FALSE, 'msg' => t('There are warnings to review before merging.'));
+	}
+
+	$worker_node = node_load($worker_nid, NULL, TRUE);
+	$from_worker_node = node_load($from_worker_nid, NULL, TRUE);
+	$contact_nid = $inv['contact_nid'];
+	$from_contact_nid = $inv['from_contact_nid'];
+	$from_contact_node = $from_contact_nid ? node_load($from_contact_nid, NULL, TRUE) : NULL;
+	$keys = sirius_worker_merge_keys($worker_node, $contact_nid);
+	$from_keys = sirius_worker_merge_keys($from_worker_node, $from_contact_nid);
+
+	sirius_minilog("Merging worker #$from_worker_nid (" . $from_worker_node->title . ") into #$worker_nid (" . $worker_node->title . ")");
+
+	// Ledger participants and accounts to recompute after the move.
+	$ledger_accounts = array();
+	if ($from_contact_nid && db_table_exists('sirius_ledger_ar')) {
+		$ledger_accounts = db_query("select distinct ledger_account from {sirius_ledger_ar} where ledger_participant in (:p)", array(':p' => array($contact_nid, $from_contact_nid)))->fetchCol();
+	}
+
+	$touched = array();
+	$txn = db_transaction();
+	try {
+		// //////////////////////////////////////////////////
+		// 1. Snapshot first, so the log is there if anything is kept
+		// //////////////////////////////////////////////////
+
+		$dropped_payperiods = array();
+		foreach (array_keys((array) $inv['payperiod_drops']) as $pp_nid) {
+			$dropped_payperiods[$pp_nid] = node_load($pp_nid, NULL, TRUE);
+		}
+
+		$dropped_worker_months = array();
+		foreach (array_keys((array) $inv['wym_drops']) as $wym_nid) {
+			$dropped_worker_months[$wym_nid] = node_load($wym_nid, NULL, TRUE);
+		}
+
+		$snapshot = array(
+			'merge' => array(
+				'kept_worker_nid' => $worker_nid,
+				'kept_contact_nid' => $contact_nid,
+				'from_worker_nid' => $from_worker_nid,
+				'from_contact_nid' => $from_contact_nid,
+				'from_sirius_id' => $from_worker_node->field_sirius_id['und'][0]['value'],
+				'kept_sirius_id' => $worker_node->field_sirius_id['und'][0]['value'],
+				'inventory' => array('items' => $inv['items'], 'warnings' => $inv['warnings'], 'notices' => $inv['notices'], 'collisions' => $inv['collisions']),
+			),
+			'from_worker_node' => $from_worker_node,
+			'from_contact_node' => $from_contact_node,
+			'dropped_payperiods' => $dropped_payperiods,
+			'dropped_worker_months' => $dropped_worker_months,
+		);
+		sirius_log('sirius_worker', 'merge', "Merged worker NID #$from_worker_nid", $from_worker_node->title, '', array($worker_nid), NULL, $snapshot);
+		sirius_minilog('Created a log entry with copies of the old worker and contact records.');
+
+		// //////////////////////////////////////////////////
+		// 1b. Drop duplicate pay periods (see check_payperiods)
+		// //////////////////////////////////////////////////
+
+		foreach ($inv['payperiod_drops'] as $pp_nid => $why) {
+			node_delete($pp_nid);
+			sirius_minilog('Deleted pay period #' . $pp_nid . ': ' . strip_tags($why));
+		}
+
+		foreach ($inv['wym_drops'] as $wym_nid => $ym) {
+			node_delete($wym_nid);
+			sirius_minilog("Deleted the merged-away worker's SMF worker month #$wym_nid ($ym); the kept worker already has one.");
+		}
+
+		// //////////////////////////////////////////////////
+		// 2. Disable the old login
+		// //////////////////////////////////////////////////
+
+		$from_user = sirius_worker_get_user($from_worker_nid);
+		if ($from_user) {
+			$from_user->status = 0;
+			unset($from_user->field_sirius_worker['und']);
+			$from_user->name = $from_worker_node->title . ' disabled ' . date('YmdHis');
+			$from_user->mail = 'disabled_' . $from_worker_nid . '_' . date('YmdHis') . '@' . variable_get('sirius_worker_dummy_domain', 'nodomain.com');
+			user_save($from_user);
+			sirius_minilog("Disabled user #" . $from_user->uid);
+		}
+
+		// //////////////////////////////////////////////////
+		// 3. Re-point field references
+		// //////////////////////////////////////////////////
+
+		$moves = array(array($from_worker_nid, $worker_nid, 'worker'));
+		if ($from_contact_nid) { $moves[] = array($from_contact_nid, $contact_nid, 'contact'); }
+
+		foreach (sirius_worker_merge_ref_fields() as $field_name => $field) {
+			foreach ($moves as $move) {
+				list($from_nid, $to_nid, $what) = $move;
+
+				$stmt = db_query("select distinct entity_type, entity_id from {" . $field['data'] . "} where " . $field['column'] . " = :from", array(':from' => $from_nid));
+				$found = FALSE;
+				while ($hr = $stmt->fetchAssoc()) {
+					$touched[$hr['entity_type']][$hr['entity_id']] = TRUE;
+					$found = TRUE;
+				}
+				if (!$found) { continue; }
+
+				foreach (array($field['data'], $field['revision']) as $table) {
+					$count = db_update($table)
+						->fields(array($field['column'] => $to_nid))
+						->condition($field['column'], $from_nid)
+						->execute();
+					if ($count) { sirius_minilog("$table: re-pointed $count row(s) from $what #$from_nid to #$to_nid"); }
+				}
+			}
+		}
+
+		// //////////////////////////////////////////////////
+		// 4. Custom tables
+		// //////////////////////////////////////////////////
+
+		foreach (sirius_worker_merge_custom_tables() as $key => $spec) {
+			if (!db_table_exists($spec['table'])) { continue; }
+			$from_value = $from_keys[$spec['key']];
+			$to_value = $keys[$spec['key']];
+			if (!$from_value) { continue; }
+			if ($from_value == $to_value) { continue; }
+			$table = $spec['table'];
+			$col = $spec['column'];
+
+			if ($spec['action'] == 'cache') {
+				$count = db_delete($table)->condition($col, $from_value)->execute();
+				if ($count) { sirius_minilog("$table: cleared $count cached row(s) for the old worker"); }
+				continue;
+			}
+
+			if ($spec['action'] == 'repoint') {
+				$count = db_update($table)->fields(array($col => $to_value))->condition($col, $from_value)->execute();
+				if ($count) { sirius_minilog("$table.$col: re-pointed $count row(s)"); }
+				continue;
+			}
+
+			// repoint_ignore / repoint_dedupe: skip rows that would break a unique key.
+			$count = db_query("update ignore {" . $table . "} set $col = :to where $col = :from", array(':to' => $to_value, ':from' => $from_value))->rowCount();
+			if ($count) { sirius_minilog("$table.$col: re-pointed $count row(s)"); }
+			$left = db_query("select count(*) from {" . $table . "} where $col = :from", array(':from' => $from_value))->fetchField();
+			if ($left) {
+				if ($spec['action'] == 'repoint_dedupe') {
+					db_delete($table)->condition($col, $from_value)->execute();
+					sirius_minilog("$table.$col: deleted $left row(s) that duplicated rows the kept worker already had");
+				} else {
+					sirius_minilog("$table.$col: left $left row(s) on the old ID because the kept worker already has a row for the same day. Fix these by hand.", 'warning');
+				}
+			}
+		}
+
+		// //////////////////////////////////////////////////
+		// 5. Delete the old worker, and the old contact if nothing uses it
+		// //////////////////////////////////////////////////
+
+		node_delete($from_worker_nid);
+		sirius_minilog("Deleted worker node #$from_worker_nid");
+
+		if ($from_contact_nid) {
+			$remaining = sirius_worker_merge_count_refs($from_contact_nid);
+			if (db_table_exists('sirius_ledger_ar')) {
+				$remaining += db_query("select count(*) from {sirius_ledger_ar} where ledger_participant = :c", array(':c' => $from_contact_nid))->fetchField();
+			}
+			if ($remaining) {
+				sirius_minilog("Kept contact node #$from_contact_nid because $remaining reference(s) to it remain.", 'warning');
+			} else {
+				node_delete($from_contact_nid);
+				sirius_minilog("Deleted contact node #$from_contact_nid");
+			}
+		}
+
+		$remaining = sirius_worker_merge_count_refs($from_worker_nid);
+		if ($remaining) {
+			throw new Exception("$remaining reference(s) to the old worker remain after re-pointing.");
+		}
+	} catch (Exception $e) {
+		$txn->rollback();
+		throw $e;
+	}
+	unset($txn);
+
+	// //////////////////////////////////////////////////
+	// 6. After commit: caches, balances, re-save
+	// //////////////////////////////////////////////////
+
+	sirius_worker_merge_clear_caches($touched);
+
+	if ($from_contact_nid && $ledger_accounts && function_exists('sirius_ledger_balance_update')) {
+		sirius_ledger_balance_purge($from_contact_nid);
+		foreach ($ledger_accounts as $account_nid) { sirius_ledger_balance_update($contact_nid, $account_nid); }
+		sirius_minilog('Recomputed ledger balances for ' . count($ledger_accounts) . ' account(s).');
+	}
+
+	if (function_exists('sirius_hour_cache_set_worker')) {
+		sirius_hour_cache_set_worker($worker_nid);
+		sirius_minilog("Rebuilt the hours cache for #$worker_nid");
+	}
+
+	$worker_node = node_load($worker_nid, NULL, TRUE);
+	node_save($worker_node);
+	sirius_minilog("Re-saved worker node #$worker_nid");
+
+	return array('success' => TRUE, 'msg' => t('Records merged.'));
+}
+
+/**
+ * How many field references to $nid remain?
+ */
+
+function sirius_worker_merge_count_refs($nid) {
+	$total = 0;
+	foreach (sirius_worker_merge_ref_fields() as $field) {
+		$total += db_query("select count(*) from {" . $field['data'] . "} where " . $field['column'] . " = :nid", array(':nid' => $nid))->fetchField();
+	}
+	return $total;
+}
+
+/**
+ * We changed field tables directly, so clear the field and entity caches for
+ * every entity we touched.
+ */
+
+function sirius_worker_merge_clear_caches($touched) {
+	foreach ($touched as $entity_type => $ids) {
+		$ids = array_keys($ids);
+		foreach ($ids as $id) {
+			cache_clear_all("field:$entity_type:$id", 'cache_field');
+		}
+		if (db_table_exists("cache_entity_$entity_type")) {
+			foreach ($ids as $id) { cache_clear_all($id, "cache_entity_$entity_type"); }
+		}
+		entity_get_controller($entity_type)->resetCache($ids);
+	}
+}
+
+/**
+ * Command line.
+ *   drush --user=1 php-eval "sirius_worker_merge_cli(KEEP_NID, FROM_NID, 'test');"
+ * 'test' prints the inventory. 'live' merges (warnings are allowed, since a
+ * person is running it on purpose; they are printed first).
+ */
+
+function sirius_worker_merge_cli($worker_nid, $from_worker_nid, $mode = 'test') {
+	sirius_minilog_echo_active(TRUE);
+	$inv = sirius_worker_merge_inventory($worker_nid, $from_worker_nid);
+	sirius_minilog("Keep #$worker_nid, merge away #$from_worker_nid");
+	foreach ($inv['items'] as $item) { sirius_minilog("WOULD MOVE  $item[count]  $item[label]"); }
+	foreach ($inv['notices'] as $msg) { sirius_minilog('NOTE     ' . strip_tags($msg)); }
+	foreach ($inv['warnings'] as $msg) { sirius_minilog('WARNING  ' . strip_tags($msg), 'warning'); }
+	foreach ($inv['errors'] as $msg) { sirius_minilog('BLOCKED  ' . strip_tags($msg), 'error'); }
+	if ($mode != 'live') {
+		sirius_minilog('TEST mode: nothing changed.');
+		return array('success' => !$inv['errors'], 'msg' => 'Test complete.');
+	}
+	$result = sirius_worker_merge($worker_nid, $from_worker_nid, array('allow_warnings' => TRUE, 'fingerprint' => $inv['fingerprint']));
+	sirius_minilog($result['msg']);
+	return $result;
+}

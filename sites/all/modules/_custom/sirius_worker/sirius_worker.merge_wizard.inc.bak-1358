@@ -1,0 +1,592 @@
+<?php
+
+/**
+ * Worker merge wizard.
+ *
+ * Steps: Choose workers -> Preview -> Merge -> Results.
+ *
+ * The wizard lives on a sirius_log node (category worker:merge_wizard, type
+ * draft / complete), like the trust election wizard. Start it from the
+ * "Merge" tab on the worker being kept (node/%/sirius_worker_merge), or from
+ * the "Merge from Above / Below" links in the duplicate ID report.
+ *
+ * The merge itself is sirius_worker_merge() in sirius_worker.merge.inc.
+ */
+
+function sirius_worker_merge_wizard_info() {
+	$items = array();
+	$items['worker_merge'] = array(
+		'name' => 'worker_merge',
+		'title' => 'Worker Merge',
+		'description' => 'Merge a duplicate worker into the worker being kept.',
+		'steps' => array(
+			'pair' => array('label' => 'Choose Workers', 'callback' => 'sirius_worker_merge_wizard_pair_form'),
+			'preview' => array('label' => 'Preview', 'callback' => 'sirius_worker_merge_wizard_preview_form'),
+			'merge' => array('label' => 'Merge', 'callback' => 'sirius_worker_merge_wizard_merge_form'),
+			'results' => array('label' => 'Results', 'callback' => 'sirius_worker_merge_wizard_results'),
+		),
+	);
+	return $items;
+}
+
+/**
+ * Access for the wizard tab on sirius_log nodes: only merge wizard logs.
+ */
+
+function sirius_worker_node_tab_merge_wizard_access($wizard_node) {
+	if (!user_access('sirius admin')) { return FALSE; }
+	return $wizard_node->field_sirius_category['und'][0]['value'] == 'worker:merge_wizard';
+}
+
+function sirius_worker_node_tab_merge_wizard($wizard_node) {
+	return sirius_node_tab_wizard($wizard_node, 'worker_merge');
+}
+
+/**
+ * Turn what someone typed (a node ID or a Sirius ID) into a worker nid.
+ * Returns array($nid, $error).
+ */
+
+function sirius_worker_merge_wizard_resolve($input) {
+	$input = trim($input);
+	if ($input === '') { return array(NULL, t('Enter a worker.')); }
+	$domain_nid = sirius_domain_nid();
+
+	// "n123" means node ID 123 and nothing else.
+	if (preg_match('/^n(\d+)$/i', $input, $matches)) {
+		$node = node_load($matches[1]);
+		if (!$node || $node->type != 'sirius_worker') { return array(NULL, t('Node @nid is not a worker.', array('@nid' => $matches[1]))); }
+		if ($domain_nid && $node->field_sirius_domain['und'][0]['target_id'] != $domain_nid) {
+			return array(NULL, t('Worker #@nid is not in your current domain.', array('@nid' => $node->nid)));
+		}
+		return array($node->nid, NULL);
+	}
+
+	// Candidates: a worker with this node ID, and any workers with this Sirius
+	// ID. Sirius IDs are often numbers too, so a number can match both.
+	$candidates = array();
+	if (preg_match('/^\d+$/', $input)) {
+		$node = node_load($input);
+		if ($node && $node->type == 'sirius_worker') {
+			if ($domain_nid && $node->field_sirius_domain['und'][0]['target_id'] != $domain_nid) {
+				return array(NULL, t('Worker #@nid is not in your current domain.', array('@nid' => $input)));
+			}
+			$candidates[$node->nid] = t('node ID');
+		}
+	}
+
+	$query = new EntityFieldQuery;
+	$query->entityCondition('entity_type', 'node');
+	$query->entityCondition('bundle', 'sirius_worker');
+	$query->fieldCondition('field_sirius_id', 'value', $input);
+	if ($domain_nid) { $query->fieldCondition('field_sirius_domain', 'target_id', $domain_nid); }
+	$stmt = $query->execute();
+	if ($stmt['node']) {
+		foreach (array_keys($stmt['node']) as $nid) {
+			if (!isset($candidates[$nid])) { $candidates[$nid] = t('Sirius ID'); }
+		}
+	}
+
+	if (count($candidates) == 1) { return array(key($candidates), NULL); }
+	if (!$candidates) {
+		return array(NULL, t('No worker found with node ID or Sirius ID "@id".', array('@id' => $input)));
+	}
+
+	// More than one match. Refuse rather than guess: this is exactly the
+	// duplicate case.
+	$list = array();
+	foreach ($candidates as $nid => $how) { $list[] = t('#@nid (@name, matched by @how)', array('@nid' => $nid, '@name' => sirius_node_title($nid), '@how' => $how)); }
+	return array(NULL, t('"@id" matches more than one worker: @list. Enter the node ID, and if a node ID and a Sirius ID clash, prefix the node ID with "n", like n@first.', array('@id' => $input, '@list' => implode('; ', $list), '@first' => key($candidates))));
+}
+
+/**
+ * Start a wizard for a pair and return the wizard node.
+ */
+
+function sirius_worker_merge_wizard_create($worker_nid, $from_worker_nid) {
+	$wizard_node = sirius_log(
+		'worker:merge_wizard',
+		'draft',
+		"Merge #$from_worker_nid into #$worker_nid",
+		'',
+		'',
+		array($worker_nid, $from_worker_nid),
+		NULL,
+		array()
+	);
+
+	$info = sirius_wizard_info('worker_merge');
+	$data = array(
+		'worker_nid' => $worker_nid,
+		'from_worker_nid' => $from_worker_nid,
+		'steps' => array('pair' => array('complete' => TRUE)),
+	);
+	sirius_wizard_data_set($info, $wizard_node, $data);
+	return $wizard_node;
+}
+
+function sirius_worker_merge_wizard_is_merged($data) {
+	return !empty($data['result']['success']);
+}
+
+/**
+ * Short description of a worker for the comparison table.
+ */
+
+function sirius_worker_merge_wizard_describe($worker_node) {
+	$contact_nid = $worker_node->field_sirius_contact['und'][0]['target_id'];
+
+	$statuses = array();
+	foreach ((array) $worker_node->field_sirius_member_status['und'] as $tmp) {
+		$term = taxonomy_term_load($tmp['tid']);
+		if ($term) { $statuses[] = check_plain($term->name); }
+	}
+	$work_status = '';
+	if ($worker_node->field_sirius_work_status['und'][0]['tid']) {
+		$term = taxonomy_term_load($worker_node->field_sirius_work_status['und'][0]['tid']);
+		if ($term) { $work_status = check_plain($term->name); }
+	}
+	$employer = '';
+	if ($worker_node->field_grievance_shop['und'][0]['target_id']) {
+		$employer = check_plain(sirius_node_title($worker_node->field_grievance_shop['und'][0]['target_id']));
+	}
+	$user = sirius_worker_get_user($worker_node->nid);
+
+	return array(
+		'name' => l($worker_node->title, 'node/' . $worker_node->nid, array('attributes' => array('target' => '_blank'))),
+		'nid' => $worker_node->nid,
+		'sirius_id' => check_plain($worker_node->field_sirius_id['und'][0]['value']),
+		// Unmasked on purpose: admins need the full SSN to tell whether two
+		// records are the same person. Odd values are shown as stored.
+		'ssn' => check_plain(sirius_ssn_format($worker_node->field_sirius_ssn['und'][0]['value']) ?: $worker_node->field_sirius_ssn['und'][0]['value']),
+		'dob' => check_plain(substr($worker_node->field_sirius_dob['und'][0]['value'], 0, 10)),
+		'email' => check_plain($worker_node->field_sirius_email['und'][0]['value']),
+		'phone' => check_plain($worker_node->field_sirius_phone['und'][0]['value']),
+		'member_status' => implode(', ', $statuses),
+		'work_status' => $work_status,
+		'employer' => $employer,
+		'login' => $user ? check_plain($user->name) . ($user->status ? '' : ' (blocked)') : t('none'),
+		'contact' => $contact_nid ? l("#$contact_nid", "node/$contact_nid", array('attributes' => array('target' => '_blank'))) : t('none'),
+		'created' => date('Y-m-d', $worker_node->created),
+	);
+}
+
+function sirius_worker_merge_wizard_comparison($worker_nid, $from_worker_nid) {
+	$keep = node_load($worker_nid);
+	$from = node_load($from_worker_nid);
+	if (!$keep || !$from || $keep->type != 'sirius_worker' || $from->type != 'sirius_worker') { return ''; }
+
+	$a = sirius_worker_merge_wizard_describe($keep);
+	$b = sirius_worker_merge_wizard_describe($from);
+	$labels = array(
+		'name' => t('Name'),
+		'nid' => t('Node ID'),
+		'sirius_id' => t('Sirius ID'),
+		'ssn' => t('SSN'),
+		'dob' => t('Date of birth'),
+		'email' => t('Email'),
+		'phone' => t('Phone'),
+		'member_status' => t('Member status'),
+		'work_status' => t('Work status'),
+		'employer' => t('Employer'),
+		'login' => t('Login'),
+		'contact' => t('Contact record'),
+		'created' => t('Created'),
+	);
+	$rows = array();
+	foreach ($labels as $key => $label) {
+		$row = array($label, $a[$key], $b[$key]);
+		if (strip_tags($a[$key]) != strip_tags($b[$key]) && !in_array($key, array('name', 'nid', 'contact', 'created'))) {
+			$rows[] = array('data' => $row, 'class' => array('sirius_worker_merge_differs'));
+		} else {
+			$rows[] = $row;
+		}
+	}
+
+	$html = '<p>' . t('The worker on the left is kept, with all of its own field values unchanged. Everything that belongs to the worker on the right moves to the left, and then the worker on the right is deleted. Rows that differ are bold.') . '</p>';
+	$html .= '<style>.sirius_worker_merge_differs td { font-weight: bold; }</style>';
+	$html .= theme('table', array(
+		'header' => array('', t('KEEP'), t('MERGE AWAY (deleted)')),
+		'rows' => $rows,
+	));
+	return $html;
+}
+
+/************************************************************************************************
+ * Step 1: Choose workers
+ ************************************************************************************************/
+
+function sirius_worker_merge_wizard_pair_form($form, &$form_state, $info, $data, $wizard_node, $current_step) {
+	$form_state['info'] = $info;
+	$form_state['wizard_nid'] = $wizard_node->nid;
+	$form_state['current_step'] = $current_step;
+
+	if (sirius_worker_merge_wizard_is_merged($data)) {
+		$form['done'] = array('#markup' => '<p>' . t('This merge has already been done. Start a new merge from the worker\'s Merge tab.') . '</p>');
+		return $form;
+	}
+
+	$form['intro'] = array(
+		'#markup' => '<p>' . t('Choose the worker to keep and the duplicate worker to merge into it. You can enter a node ID or a Sirius ID (or n plus the node ID, like n12345, to mean the node ID only). Nothing changes until the Merge step.') . '</p>',
+	);
+
+	$form['worker'] = array(
+		'#type' => 'textfield',
+		'#title' => t('Worker to KEEP'),
+		'#size' => 12,
+		'#required' => TRUE,
+		'#default_value' => $data['worker_nid'],
+	);
+
+	$form['from_worker'] = array(
+		'#type' => 'textfield',
+		'#title' => t('Duplicate worker to MERGE AWAY (will be deleted)'),
+		'#size' => 12,
+		'#required' => TRUE,
+		'#default_value' => $data['from_worker_nid'],
+	);
+
+	$form['submit'] = array(
+		'#type' => 'submit',
+		'#value' => t('Next: Preview'),
+	);
+
+	return $form;
+}
+
+function sirius_worker_merge_wizard_pair_form_validate($form, &$form_state) {
+	if (empty($form_state['values']['worker'])) { return; }
+	list($nid, $error) = sirius_worker_merge_wizard_resolve($form_state['values']['worker']);
+	if ($error) { form_set_error('worker', $error); }
+	$form_state['worker_nid'] = $nid;
+
+	list($from_nid, $error) = sirius_worker_merge_wizard_resolve($form_state['values']['from_worker']);
+	if ($error) { form_set_error('from_worker', $error); }
+	$form_state['from_worker_nid'] = $from_nid;
+
+	if ($nid && $from_nid && $nid == $from_nid) {
+		form_set_error('from_worker', t('The two workers are the same.'));
+	}
+}
+
+function sirius_worker_merge_wizard_pair_form_submit($form, &$form_state) {
+	$info = $form_state['info'];
+	$wizard_node = node_load($form_state['wizard_nid'], NULL, TRUE);
+	$data = sirius_wizard_data($info, $wizard_node);
+	if (sirius_worker_merge_wizard_is_merged($data)) { return; }
+
+	$data['worker_nid'] = $form_state['worker_nid'];
+	$data['from_worker_nid'] = $form_state['from_worker_nid'];
+	unset($data['fingerprint']);
+	unset($data['warnings_ack']);
+
+	$wizard_node->field_sirius_message['und'][0]['value'] = "Merge #$data[from_worker_nid] into #$data[worker_nid]";
+	sirius_wizard_submit($info, $data, $wizard_node, $form_state['current_step'], t('Workers chosen.'));
+}
+
+/************************************************************************************************
+ * Step 2: Preview
+ ************************************************************************************************/
+
+function sirius_worker_merge_wizard_preview_form($form, &$form_state, $info, $data, $wizard_node, $current_step) {
+	$form_state['info'] = $info;
+	$form_state['wizard_nid'] = $wizard_node->nid;
+	$form_state['current_step'] = $current_step;
+
+	if (sirius_worker_merge_wizard_is_merged($data)) {
+		$form['done'] = array('#markup' => '<p>' . t('This merge has already been done. See the Results step.') . '</p>');
+		return $form;
+	}
+
+	$inv = sirius_worker_merge_inventory($data['worker_nid'], $data['from_worker_nid']);
+	$form_state['has_warnings'] = !empty($inv['warnings']);
+
+	// What the person was looking at. If the records change before they
+	// click, validation catches it and shows the new preview.
+	$form['fingerprint'] = array('#type' => 'hidden', '#value' => $inv['fingerprint']);
+
+	$html = sirius_worker_merge_wizard_comparison($data['worker_nid'], $data['from_worker_nid']);
+	$html .= sirius_worker_merge_wizard_render_inventory($inv);
+	$form['preview'] = array('#markup' => $html);
+
+	if ($inv['errors']) {
+		$form['blocked'] = array(
+			'#markup' => '<p><strong>' . t('This merge cannot go ahead until the blockers above are fixed. Fix them, then reload this page.') . '</strong></p>',
+		);
+		return $form;
+	}
+
+	if ($inv['warnings']) {
+		$form['warnings_ack'] = array(
+			'#type' => 'checkbox',
+			'#title' => t('I have reviewed the warnings above and still want to merge.'),
+			'#required' => TRUE,
+		);
+	}
+
+	$form['submit'] = array(
+		'#type' => 'submit',
+		'#value' => t('Next: Merge'),
+	);
+
+	return $form;
+}
+
+function sirius_worker_merge_wizard_preview_form_validate($form, &$form_state) {
+	$wizard_node = node_load($form_state['wizard_nid'], NULL, TRUE);
+	$data = sirius_wizard_data($form_state['info'], $wizard_node);
+	$inv = sirius_worker_merge_inventory($data['worker_nid'], $data['from_worker_nid']);
+	if ($inv['fingerprint'] != $form_state['input']['fingerprint']) {
+		form_set_error('', t('The records changed while you were looking at the preview. Review the updated preview below.'));
+	}
+	$form_state['fingerprint'] = $inv['fingerprint'];
+}
+
+function sirius_worker_merge_wizard_preview_form_submit($form, &$form_state) {
+	$info = $form_state['info'];
+	$wizard_node = node_load($form_state['wizard_nid'], NULL, TRUE);
+	$data = sirius_wizard_data($info, $wizard_node);
+	if (sirius_worker_merge_wizard_is_merged($data)) { return; }
+
+	$data['fingerprint'] = $form_state['fingerprint'];
+	$data['warnings_ack'] = $form_state['has_warnings'] ? (bool) $form_state['values']['warnings_ack'] : FALSE;
+	sirius_wizard_submit($info, $data, $wizard_node, $form_state['current_step'], t('Preview reviewed.'));
+}
+
+function sirius_worker_merge_wizard_render_inventory($inv) {
+	$html = '';
+
+	if ($inv['errors']) {
+		$html .= '<h2>' . t('Blockers') . '</h2>';
+		$html .= '<div class="messages error"><ul><li>' . implode('</li><li>', $inv['errors']) . '</li></ul></div>';
+	}
+
+	if ($inv['warnings']) {
+		$html .= '<h2>' . t('Warnings') . '</h2>';
+		$html .= '<div class="messages warning"><ul><li>' . implode('</li><li>', $inv['warnings']) . '</li></ul></div>';
+	}
+
+	if ($inv['notices']) {
+		$html .= '<h2>' . t('Good to know') . '</h2>';
+		$html .= '<ul><li>' . implode('</li><li>', $inv['notices']) . '</li></ul>';
+	}
+
+	$html .= '<h2>' . t('What will move to the kept worker') . '</h2>';
+	if (!$inv['items']) {
+		$html .= '<p>' . t('Nothing points at the duplicate worker or its contact, so only the duplicate record itself will be deleted.') . '</p>';
+	} else {
+		$rows = array();
+		$total = 0;
+		foreach ($inv['items'] as $item) {
+			$rows[] = array(
+				check_plain($item['label']),
+				($item['points_at'] == 'contact' ? t('Contact') : t('Worker')),
+				number_format($item['count']),
+			);
+			$total += $item['count'];
+		}
+		$rows[] = array('<strong>' . t('Total') . '</strong>', '', '<strong>' . number_format($total) . '</strong>');
+		$html .= theme('table', array(
+			'header' => array(t('What'), t('Points at the old'), t('Rows')),
+			'rows' => $rows,
+		));
+	}
+
+	$html .= '<p>' . t('Not covered: worker IDs written inside free text or JSON (for example notes, or the S2 nightly sync). The old records are saved as JSON in a log entry on the kept worker, but there is no automatic undo.') . '</p>';
+	return $html;
+}
+
+/************************************************************************************************
+ * Step 3: Merge
+ ************************************************************************************************/
+
+function sirius_worker_merge_wizard_merge_form($form, &$form_state, $info, $data, $wizard_node, $current_step) {
+	$form_state['info'] = $info;
+	$form_state['wizard_nid'] = $wizard_node->nid;
+	$form_state['current_step'] = $current_step;
+
+	if (sirius_worker_merge_wizard_is_merged($data)) {
+		$form['done'] = array('#markup' => '<p>' . t('This merge has already been done. See the Results step.') . '</p>');
+		return $form;
+	}
+
+	$keep = node_load($data['worker_nid']);
+	$from = node_load($data['from_worker_nid']);
+	if (!$keep || !$from) {
+		$form['missing'] = array('#markup' => '<p>' . t('One of the workers no longer exists. Go back to Choose Workers.') . '</p>');
+		return $form;
+	}
+
+	if (!empty($data['result']) && empty($data['result']['success'])) {
+		$form['last'] = array(
+			'#markup' => '<div class="messages error">' . t('The last attempt failed and nothing was changed: @msg', array('@msg' => $data['result']['msg'])) . '</div>' . $data['result']['log_html'],
+		);
+	}
+
+	$form['intro'] = array(
+		'#markup' => '<p>' . t('You are about to merge <strong>@from</strong> (#@from_nid) into <strong>@keep</strong> (#@keep_nid). @from will be deleted. This cannot be undone.', array(
+			'@from' => $from->title, '@from_nid' => $from->nid,
+			'@keep' => $keep->title, '@keep_nid' => $keep->nid,
+		)) . '</p>',
+	);
+
+	$form['confirm_nid'] = array(
+		'#type' => 'textfield',
+		'#title' => t('To confirm, type the node ID of the worker being deleted (@nid)', array('@nid' => $from->nid)),
+		'#size' => 12,
+		'#required' => TRUE,
+	);
+
+	$form['submit'] = array(
+		'#type' => 'submit',
+		'#value' => t('Merge now'),
+	);
+
+	return $form;
+}
+
+function sirius_worker_merge_wizard_merge_form_validate($form, &$form_state) {
+	$wizard_node = node_load($form_state['wizard_nid'], NULL, TRUE);
+	$data = sirius_wizard_data($form_state['info'], $wizard_node);
+	if (trim($form_state['values']['confirm_nid']) != $data['from_worker_nid']) {
+		form_set_error('confirm_nid', t('That is not the node ID of the worker being deleted.'));
+	}
+}
+
+function sirius_worker_merge_wizard_merge_form_submit($form, &$form_state) {
+	$info = $form_state['info'];
+	$wizard_nid = $form_state['wizard_nid'];
+	$wizard_node = node_load($wizard_nid, NULL, TRUE);
+	$data = sirius_wizard_data($info, $wizard_node);
+	if (sirius_worker_merge_wizard_is_merged($data)) { return; }
+
+	sirius_minilog_reset();
+	$result = sirius_worker_merge($data['worker_nid'], $data['from_worker_nid'], array(
+		'fingerprint' => $data['fingerprint'],
+		'allow_warnings' => !empty($data['warnings_ack']),
+	));
+	$result['log_html'] = sirius_minilog_render_html();
+	$result['ts'] = time();
+	global $user;
+	$result['uid'] = $user->uid;
+
+	// The merge re-points this log node's handler fields in the database, so
+	// reload it before saving, or we would write the old worker back.
+	$wizard_node = node_load($wizard_nid, NULL, TRUE);
+	$data = sirius_wizard_data($info, $wizard_node);
+	$data['result'] = $result;
+
+	if ($result['success']) {
+		$wizard_node->field_sirius_type['und'][0]['value'] = 'complete';
+		sirius_wizard_submit($info, $data, $wizard_node, $form_state['current_step'], t('Workers merged.'));
+		return;
+	}
+
+	// Records changed since the preview: send them back to it.
+	if (!empty($data['fingerprint'])) {
+		$inv = sirius_worker_merge_inventory($data['worker_nid'], $data['from_worker_nid']);
+		if ($inv['fingerprint'] != $data['fingerprint']) {
+			$data['steps']['preview']['complete'] = FALSE;
+			unset($data['fingerprint']);
+		}
+	}
+	sirius_wizard_submit($info, $data, $wizard_node, $form_state['current_step'], t('The merge did not run.'), array('incomplete' => TRUE));
+	drupal_set_message($result['msg'], 'error');
+}
+
+/************************************************************************************************
+ * Step 4: Results
+ ************************************************************************************************/
+
+function sirius_worker_merge_wizard_results($info, $data, $wizard_node, $current_step) {
+	$result = $data['result'];
+	if (!$result) {
+		return array('#markup' => '<p>' . t('The merge has not been run yet.') . '</p>');
+	}
+
+	$html = '';
+	if ($result['success']) {
+		$html .= '<div class="messages status">' . t('Merged on @date. Worker #@from was merged into @keep.', array(
+			'@date' => date('Y-m-d H:i', $result['ts']),
+			'@from' => $data['from_worker_nid'],
+			'@keep' => l(sirius_node_title($data['worker_nid']), 'node/' . $data['worker_nid']),
+		)) . '</div>';
+	} else {
+		$html .= '<div class="messages error">' . check_plain($result['msg']) . '</div>';
+	}
+	$html .= '<h2>' . t('Log') . '</h2>';
+	$html .= $result['log_html'];
+	return array('#markup' => $html);
+}
+
+/************************************************************************************************
+ * "Merge" tab on the worker: start a wizard with this worker as the one to keep.
+ ************************************************************************************************/
+
+function sirius_node_tab_worker_merge_access($worker_node) {
+	return user_access('sirius admin');
+}
+
+function sirius_node_tab_worker_merge($worker_node) {
+	return drupal_get_form('sirius_node_tab_worker_merge_form', $worker_node);
+}
+
+function sirius_node_tab_worker_merge_form($form, &$form_state, $worker_node) {
+	$form_state['worker_nid'] = $worker_node->nid;
+
+	$form['intro'] = array(
+		'#markup' => '<p>' . t('Merge a duplicate worker into <strong>@name</strong>. The next screens show you everything that will move, and anything that needs fixing first, before anything changes.', array('@name' => $worker_node->title)) . '</p>',
+	);
+
+	$form['from_worker'] = array(
+		'#type' => 'textfield',
+		'#size' => 12,
+		'#title' => t('Duplicate worker to merge away (node ID or Sirius ID)'),
+		'#required' => TRUE,
+		'#default_value' => isset($_GET['from_worker_nid']) ? check_plain($_GET['from_worker_nid']) : '',
+	);
+
+	$form['submit'] = array(
+		'#type' => 'submit',
+		'#value' => t('Start'),
+	);
+
+	// Earlier merge wizards for this worker.
+	$query = new EntityFieldQuery;
+	$query->entityCondition('entity_type', 'node');
+	$query->entityCondition('bundle', 'sirius_log');
+	$query->fieldCondition('field_sirius_category', 'value', 'worker:merge_wizard');
+	$query->fieldCondition('field_sirius_log_handler', 'target_id', $worker_node->nid);
+	$query->propertyOrderBy('nid', 'desc');
+	$query->range(0, 20);
+	$stmt = $query->execute();
+	if ($stmt['node']) {
+		$rows = array();
+		foreach (node_load_multiple(array_keys($stmt['node'])) as $log_node) {
+			$rows[] = array(
+				date('Y-m-d H:i', $log_node->created),
+				check_plain($log_node->field_sirius_message['und'][0]['value']),
+				check_plain($log_node->field_sirius_type['und'][0]['value']),
+				l(t('Open'), 'node/' . $log_node->nid . '/sirius_worker_merge_wizard', array('attributes' => array('class' => array('tool-button')))),
+			);
+		}
+		$form['history'] = array(
+			'#markup' => '<h2>' . t('Earlier merges') . '</h2>' . theme('table', array('header' => array(t('Started'), t('Merge'), t('Status'), ''), 'rows' => $rows)),
+			'#weight' => 100,
+		);
+	}
+
+	return $form;
+}
+
+function sirius_node_tab_worker_merge_form_validate($form, &$form_state) {
+	list($from_nid, $error) = sirius_worker_merge_wizard_resolve($form_state['values']['from_worker']);
+	if ($error) { form_set_error('from_worker', $error); return; }
+	if ($from_nid == $form_state['worker_nid']) { form_set_error('from_worker', t('That is this worker.')); return; }
+	$form_state['from_worker_nid'] = $from_nid;
+}
+
+function sirius_node_tab_worker_merge_form_submit($form, &$form_state) {
+	$wizard_node = sirius_worker_merge_wizard_create($form_state['worker_nid'], $form_state['from_worker_nid']);
+	drupal_goto('node/' . $wizard_node->nid . '/sirius_worker_merge_wizard');
+}
