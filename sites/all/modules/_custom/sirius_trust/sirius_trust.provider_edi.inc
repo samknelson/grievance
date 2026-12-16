@@ -397,8 +397,34 @@ class Sirius_Trust_Provider_Edi_Report_Generator extends Report_Cache_Report_Gen
 
 	public function edi_fields() { return array(); }
 
+  /**
+   * Carrier feeds go out as plain ASCII. Names like "Rayénari" are stored in
+   * Sirius as UTF-8, and carriers that read the file as Latin-1 / Windows-1252
+   * see "RayÃ©nari". Multi-byte characters also break fixed-width layouts,
+   * because sprintf pads by bytes, not characters. So accented letters are
+   * transliterated (é -> e, ñ -> n, ß -> ss) and anything left that is not
+   * ASCII is dropped.
+   *
+   * A generator can opt out by setting 'edi_charset' => 'utf8' in info().
+   */
+  protected $edi_charset_cache = NULL;
+
+  public function edi_charset() {
+    if (!isset($this->edi_charset_cache)) {
+      $info = $this->info();
+      $this->edi_charset_cache = !empty($info['edi_charset']) ? $info['edi_charset'] : 'ascii';
+    }
+    return $this->edi_charset_cache;
+  }
+
+  public function edi_clean_value($val) {
+    if (!isset($val)) { return ''; }
+    if ($this->edi_charset() == 'utf8') { return $val; }
+    return sirius_trust_edi_ascii($val);
+  }
+
   public function edi_format_fixed_field($val, $field_data) {
-    if (!isset($val)) { $val = ''; }
+    $val = $this->edi_clean_value($val);
     $width = $field_data['width'];
     $format = '%-' . $width . '.' . $width . 's';
     return sprintf($format, $val);
@@ -498,7 +524,7 @@ class Sirius_Trust_Provider_Edi_Report_Generator extends Report_Cache_Report_Gen
       $result = $this->edi_render_premium($report_id);
       fputcsv($fp, array_values($result['header']));
       foreach ($result['rows'] as $row) {
-        fputcsv($fp, array_values($row));
+        fputcsv($fp, array_map(array($this, 'edi_clean_value'), array_values($row)));
       }
     } else {
   		$query = db_select('report_cache');
@@ -517,7 +543,7 @@ class Sirius_Trust_Provider_Edi_Report_Generator extends Report_Cache_Report_Gen
         foreach ($result['rows'] as $hr) {
           $row = array();
           foreach ($fields as $field_name => $field_data) {
-            $row[] = strip_tags($hr[$field_name]);
+            $row[] = $this->edi_clean_value(strip_tags($hr[$field_name]));
           }
 
           fputcsv($fp, $row);
@@ -535,7 +561,7 @@ class Sirius_Trust_Provider_Edi_Report_Generator extends Report_Cache_Report_Gen
   			$hr = $info['generator']->row_decode($hr['report_data']);
   			$row = array();
   			foreach ($fields as $name => $prompt) {
-  				$row[] = strip_tags($hr[$name]);
+  				$row[] = $this->edi_clean_value(strip_tags($hr[$name]));
   			}
   			fputcsv($fp, $row);
   		}
@@ -549,7 +575,7 @@ class Sirius_Trust_Provider_Edi_Report_Generator extends Report_Cache_Report_Gen
         foreach ($result['rows'] as $hr) {
           $row = array();
           foreach ($fields as $field_name => $field_data) {
-            $row[] = strip_tags($hr[$field_name]);
+            $row[] = $this->edi_clean_value(strip_tags($hr[$field_name]));
           }
 
           fputcsv($fp, $row);
@@ -744,4 +770,46 @@ class Sirius_Trust_Provider_Edi_Report_Generator extends Report_Cache_Report_Gen
     $benefit_node = node_load($wb_node->field_sirius_trust_benefit['und'][0]['target_id']);
     return $benefit_node->field_sirius_id['und'][0]['value'];
   }
+}
+
+/**
+ * Transliterate a UTF-8 string to plain ASCII for carrier EDI feeds.
+ */
+function sirius_trust_edi_ascii($str) {
+  $str = (string) $str;
+  if ($str === '' || !preg_match('/[^\x00-\x7F]/', $str)) { return $str; }
+
+  static $map = NULL;
+  if ($map === NULL) {
+    $map = array(
+      'À'=>'A','Á'=>'A','Â'=>'A','Ã'=>'A','Ä'=>'A','Å'=>'A','Æ'=>'AE','Ç'=>'C',
+      'È'=>'E','É'=>'E','Ê'=>'E','Ë'=>'E','Ì'=>'I','Í'=>'I','Î'=>'I','Ï'=>'I',
+      'Ð'=>'D','Ñ'=>'N','Ò'=>'O','Ó'=>'O','Ô'=>'O','Õ'=>'O','Ö'=>'O','Ø'=>'O',
+      'Ù'=>'U','Ú'=>'U','Û'=>'U','Ü'=>'U','Ý'=>'Y','Þ'=>'TH','ß'=>'ss',
+      'à'=>'a','á'=>'a','â'=>'a','ã'=>'a','ä'=>'a','å'=>'a','æ'=>'ae','ç'=>'c',
+      'è'=>'e','é'=>'e','ê'=>'e','ë'=>'e','ì'=>'i','í'=>'i','î'=>'i','ï'=>'i',
+      'ð'=>'d','ñ'=>'n','ò'=>'o','ó'=>'o','ô'=>'o','õ'=>'o','ö'=>'o','ø'=>'o',
+      'ù'=>'u','ú'=>'u','û'=>'u','ü'=>'u','ý'=>'y','þ'=>'th','ÿ'=>'y',
+      'Ā'=>'A','ā'=>'a','Ă'=>'A','ă'=>'a','Ą'=>'A','ą'=>'a','Ć'=>'C','ć'=>'c',
+      'Č'=>'C','č'=>'c','Ď'=>'D','ď'=>'d','Đ'=>'D','đ'=>'d','Ē'=>'E','ē'=>'e',
+      'Ę'=>'E','ę'=>'e','Ě'=>'E','ě'=>'e','Ğ'=>'G','ğ'=>'g','Ī'=>'I','ī'=>'i',
+      'İ'=>'I','ı'=>'i','Ł'=>'L','ł'=>'l','Ń'=>'N','ń'=>'n','Ň'=>'N','ň'=>'n',
+      'Ō'=>'O','ō'=>'o','Ő'=>'O','ő'=>'o','Œ'=>'OE','œ'=>'oe','Ř'=>'R','ř'=>'r',
+      'Ś'=>'S','ś'=>'s','Ş'=>'S','ş'=>'s','Š'=>'S','š'=>'s','Ţ'=>'T','ţ'=>'t',
+      'Ť'=>'T','ť'=>'t','Ū'=>'U','ū'=>'u','Ů'=>'U','ů'=>'u','Ű'=>'U','ű'=>'u',
+      'Ÿ'=>'Y','Ź'=>'Z','ź'=>'z','Ż'=>'Z','ż'=>'z','Ž'=>'Z','ž'=>'z',
+      '‘'=>"'",'’'=>"'",'‚'=>"'",'“'=>'"','”'=>'"','„'=>'"','–'=>'-','—'=>'-',
+      '…'=>'...',"\xC2\xA0"=>' ','´'=>"'",'`'=>"'",
+    );
+  }
+  $str = strtr($str, $map);
+
+  // Anything the map missed: strip accents with intl if it is installed.
+  if (preg_match('/[^\x00-\x7F]/', $str) && class_exists('Normalizer')) {
+    $decomposed = Normalizer::normalize($str, Normalizer::FORM_D);
+    if ($decomposed !== FALSE) { $str = preg_replace('/\p{Mn}+/u', '', $decomposed); }
+  }
+
+  // Drop whatever is still not ASCII.
+  return preg_replace('/[^\x00-\x7F]/', '', $str);
 }
