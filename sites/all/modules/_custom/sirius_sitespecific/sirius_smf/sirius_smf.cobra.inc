@@ -141,7 +141,6 @@ class Sirius_Smf_Cobra extends Sirius_Singleton {
 		$rates['M']['L']['Family'] = 618.69;
 		$rates['M']['D']['Family'] = 670.57;
 		$rates['M']['LADC']['Family'] = 660.74;
-
 		$rate = $rates[$medical][$dental][$tier];
 		if (!$rate) { 
 			$msg = "Rate not found for medical = $medical, dental = $dental, tier = $tier";

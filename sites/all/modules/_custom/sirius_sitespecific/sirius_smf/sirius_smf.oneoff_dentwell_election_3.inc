@@ -128,11 +128,12 @@ class Sirius_Smf_Batchrunner_Oneoff_Dentwell_Election_3 extends Sirius_Batchrunn
 	  	$new_election_node->{$key} = $val;
 	  }
 
-		$new_election_node->field_sirius_date_start['und'][0]['value'] = date('Y-m-d') . ' 00:00:00';
-		$prior_election_node->field_sirius_date_end['und'][0]['value'] = date('Y-m-d', strtotime('-1 day')) . ' 00:00:00';
+		$new_election_node->field_sirius_date_start['und'][0]['value'] = '2025-08-01 00:00:00';
+		$prior_election_node->field_sirius_date_end['und'][0]['value'] = '2025-07-31 00:00:00';
 
 		// Remove delta
 		$val = $new_election_node->field_sirius_trust_benefits['und'];
+		if (!$val) { $val = array(); }
 		foreach ($val as $delta => $ignore) {
 			if ($val[$delta]['target_id'] == $lookups['delta']) {
 				unset($val[$delta]);
@@ -142,8 +143,10 @@ class Sirius_Smf_Batchrunner_Oneoff_Dentwell_Election_3 extends Sirius_Batchrunn
 		// Add dentwell
 		$val[] = array('target_id' => $lookups['dentwell']);
 		$val = array_values($val);
+
 		$new_election_node->field_sirius_trust_benefits['und'] = $val;
 
+		$mode = $this->mode($context);
 		if ($mode != 'live') {
 			sirius_minilog("(Skipping save because mode = $mode)");
 			return array('success' => TRUE);
@@ -152,9 +155,6 @@ class Sirius_Smf_Batchrunner_Oneoff_Dentwell_Election_3 extends Sirius_Batchrunn
 		node_save($prior_election_node);
 		node_save($new_election_node);
 		sirius_minilog("*** Election saved: " . $new_election_node->title . ' (' . $new_election_node->nid . ')');
-		++$lookups['count'];
-
-		node_save($election_node);
 	}
 
 	public function worker_nids() {

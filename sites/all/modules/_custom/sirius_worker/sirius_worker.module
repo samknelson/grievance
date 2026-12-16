@@ -334,9 +334,11 @@ function sirius_worker_form_alter(&$form, &$form_state, $form_id) {
     // @todo - Have you ever seen such crappy code?  Good god, it must be 11:00 PM on the night we're launching.
     //        Somebody should really clean this up tout suite.
     //        Look, let's just pretend this never happened, ok?  It'll be just between you and me?
+    /*
     if (!$form['nid']['#value']) {
       $form['field_sirius_id']["und"][0]['value']['#default_value'] = sirius_worker_nextid();
     }
+    */
   }
 }
 
@@ -360,11 +362,13 @@ function sirius_worker_node_presave($worker_node) {
 }
 
 function sirius_worker_nextid() {
+  lock_acquire('sirius_worker_nextid', 10);
   $id = sirius_domain_variable_get('sirius_worker_nextid');
   if (!$id) { $id = 1000000; }
   ++$id; 
   sirius_domain_variable_set('sirius_worker_nextid', $id);
   drupal_alter('sirius_worker_nextid', $id);
+  lock_release('sirius_worker_nextid');
   return $id;
 }
 

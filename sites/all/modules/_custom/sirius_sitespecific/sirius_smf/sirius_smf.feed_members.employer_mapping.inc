@@ -263,8 +263,8 @@ function sirius_smf_feed_members_employer_mapping($from) {
 	$map['H0480'] = array('employer_id' => 'B0480', 'note' => 'Coverage coming from DOUBLETREE BY HILTON LA DOWNTO: Non-Banquet Hotel Worker');
 	$map['H0702'] = array('employer_id' => 'H0702', 'note' => 'Coverage coming from SANTA ANITA PARK: Event Center Worker');
 	$map['H0975'] = array('employer_id' => 'H0975', 'note' => 'Coverage coming from FOX STUDIO LOT, LLC: Cafeteria Worker');
-	$map['C0085'] = array('employer_id' => 'C0085', 'note' => 'Coverage coming from WORKER POWER PAC: PA Worker');
-	$map['C0086'] = array('employer_id' => 'C0085', 'note' => 'Coverage coming from WORKER POWER PAC: PA Worker');
+	$map['C0085'] = array('employer_id' => 'C0085', 'note' => 'Coverage coming from WORKER POWER PAC');
+	$map['C0086'] = array('employer_id' => 'C0086', 'note' => 'Coverage coming from WORKER POWER NONPROFIT: PA Worker');
 	$map['D9999'] = array('note' => 'Coverage coming from DISABILITY: ');
 	$map['E8888'] = array('note' => 'Coverage coming from SELF PAY TYPE E SUBSIDY: ');
 	$map['E9999'] = array('note' => 'Coverage coming from SELF PAY TYPE E: ');
@@ -373,7 +373,7 @@ function sirius_smf_feed_members_employer_mapping($from) {
 	$map['C0096'] = array('employer_id' => 'C0090', 'note' => 'Coverage coming from UNITE HERE LOCAL 11 BENEFIT: PA Worker');
 	$map['C0097'] = array('employer_id' => 'C0090', 'note' => 'Coverage coming from UNITE HERE LOCAL 11 BENEFIT: PA Worker');
 	$map['C0252'] = array('employer_id' => 'C0250', 'note' => 'Coverage coming from W HOLLYWOOD RESTAURANT (FORMERLY MOSAIC/DELPHINE)');
-
+	$map['C0992'] = array('employer_id' => 'C0992', 'note' => 'Coverage coming from SSP ONTARIO');
 
 	
 	return $map[$from];
