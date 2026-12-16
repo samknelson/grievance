@@ -79,10 +79,19 @@ function sirius_ledger_node_tab_account_ar_export_form_submit($form, &$form_stat
 		if ($header['reference']) { $row[] = $entry['reference_title']; }
 		if ($header['memo']) { $row[] = $entry['ledger_memo']; }
 
-		$node = node_load($entry['ledger_reference']);
-		if ($node && ($node->type == 'sirius_payment')) { 
-			$row[] = $node->field_sirius_datetime_created['und'][0]['value'];
-			$row[] = $node->field_sirius_datetime['und'][0]['value'];
+		if ($entry['ledger_reference']) {
+			$sql = "select type from node where nid = :nid";
+			$stmt2 = sirius_sql_query($sql, array(':nid' => $entry['ledger_reference']));
+			$hr2 = $stmt2->fetchAssoc();
+
+			if ($hr2['type'] == 'sirius_payment') {
+				$node = node_load($entry['ledger_reference']);
+				$row[] = $node->field_sirius_datetime_created['und'][0]['value'];
+				$row[] = $node->field_sirius_datetime['und'][0]['value'];
+			} else {
+				$row[] = '';
+				$row[] = '';
+			}
 		} else {
 			$row[] = '';
 			$row[] = '';
