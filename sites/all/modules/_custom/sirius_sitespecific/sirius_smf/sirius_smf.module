@@ -305,8 +305,7 @@ function sirius_smf_report_cache_info() {
   sirius_require('sirius_smf', 'reports/oe_transition.inc');
   sirius_require('sirius_smf', 'reports/elections_missing_addlife.inc');
   sirius_require('sirius_smf', 'reports/oe_transition_detail.inc');
-
-
+  sirius_require('sirius_smf', 'reports/employer_tier.inc');
 
   Sirius_Smf_Report_Empstatus::getInstance()->setInfo($items);
   Sirius_Smf_Report_Emppop::getInstance()->setInfo($items);
@@ -340,6 +339,7 @@ function sirius_smf_report_cache_info() {
   Sirius_Smf_Report_Oe_Transition::getInstance()->setInfo($items);
   Sirius_Smf_Report_Elections_Missing_Addlife::getInstance()->setInfo($items);
   Sirius_Smf_Report_Oe_Transition_Detail::getInstance()->setInfo($items);
+  Sirius_Smf_Report_Employer_Tier::getInstance()->setInfo($items);
 
   return $items;
 }
