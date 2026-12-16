@@ -20,9 +20,10 @@ function sirius_smf_dashboard_member_overview_data($prefs, $options = array()) {
 	}
 	$ea = Sirius_Ledger_EA::getInstance();
 	$ea_node = $ea->fetch($worker_node->nid, $ee_account_nid, FALSE);
+	// Currency does not depend on the worker having an EA record; always load it.
+	$currency = sirius_ledger_currency_from_account_nid($ee_account_nid);
 	if ($ea_node) {
 		$invoice = Sirius_Ledger_Invoices::getInstance();
-		$currency = sirius_ledger_currency_from_account_nid($ee_account_nid);
 	}
 
 	if ($invoice) {
@@ -130,7 +131,7 @@ function sirius_smf_dashboard_member_overview_data($prefs, $options = array()) {
 	$html .= "<td>";
 	$html .= "<strong>Balance</strong>";
 	$html .= "<br>";
-	$html .= $currency->render_amt($balances['balance_out']);
+	$html .= ($currency && isset($balances['balance_out']) ? $currency->render_amt($balances['balance_out']) : '-');
 	$html .= "</td>";
 	$html .= "<td>";
 	$html .= "<strong>Current Coverage</strong><br />";

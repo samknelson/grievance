@@ -1,8 +1,20 @@
 <?php
 
 function sirius_smf_elections_cleanup_policy() {
+	sirius_domain(2457501);
 	sirius_denorm_realtime(FALSE);
-	$limit = 100;
+	$limit = 2000;
+
+ 	$sql = "select count(*) as c from node ";
+	$sql .= "left join field_data_field_sirius_trust_policy on field_data_field_sirius_trust_policy.entity_type = 'node' and field_data_field_sirius_trust_policy.entity_id = node.nid ";
+	$sql .= "left join field_data_field_grievance_shop on field_data_field_grievance_shop.entity_type = 'node' and field_data_field_grievance_shop.entity_id = node.nid ";
+	$sql .= "where type = 'sirius_trust_worker_election' ";
+	$sql .= "and field_grievance_shop_target_id is not null ";
+	$sql .= "and field_sirius_trust_policy_target_id is null ";
+
+	$stmt = sirius_sql_query($sql, array());
+	$hr = $stmt->fetchAssoc();
+	$grand_total = $hr['c'];
 
  	$sql = "select * from node ";
 	$sql .= "left join field_data_field_sirius_trust_policy on field_data_field_sirius_trust_policy.entity_type = 'node' and field_data_field_sirius_trust_policy.entity_id = node.nid ";
@@ -12,7 +24,8 @@ function sirius_smf_elections_cleanup_policy() {
 	$sql .= "and field_sirius_trust_policy_target_id is null ";
 	// $sql .= "and nid = 6683660 ";
 	$sql .= "order by nid desc ";
-	// $sql .= "limit $limit ";
+	$sql .= "limit $limit ";
+
 
 	$stmt = sirius_sql_query($sql, array());
 
@@ -27,7 +40,7 @@ function sirius_smf_elections_cleanup_policy() {
 	foreach ($election_nids as $election_nid) {
 		++$count;
 		$election_node = node_load($election_nid);
-		sirius_minilog("Cleaning up $count / $total: " . $election_node->title . " ($election_nid)");
+		sirius_minilog("Cleaning up $count / $total / $grand_total: " . $election_node->title . " ($election_nid)");
 		sirius_minilog_indent();
 		$employer_node = node_load($election_node->field_grievance_shop['und'][0]['target_id']);
 		if (!$employer_node) {
@@ -49,15 +62,27 @@ function sirius_smf_elections_cleanup_policy() {
 }
 
 function sirius_smf_elections_cleanup_employer() {
+	sirius_domain(2457501);
 	sirius_denorm_realtime(FALSE);
-	$limit = 100;
+	$limit = 2000;
+
+ 	$sql = "select count(*) as c from node ";
+	$sql .= "left join field_data_field_grievance_shop on field_data_field_grievance_shop.entity_type = 'node' and field_data_field_grievance_shop.entity_id = node.nid ";
+	$sql .= "where type = 'sirius_trust_worker_election' ";
+	$sql .= "and field_grievance_shop_target_id is null ";
+
+	$stmt = sirius_sql_query($sql, array());
+	$hr = $stmt->fetchAssoc();
+	$grand_total = $hr['c'];
+
+
 
  	$sql = "select * from node ";
 	$sql .= "left join field_data_field_grievance_shop on field_data_field_grievance_shop.entity_type = 'node' and field_data_field_grievance_shop.entity_id = node.nid ";
 	$sql .= "where type = 'sirius_trust_worker_election' ";
 	$sql .= "and field_grievance_shop_target_id is null ";
 	$sql .= "order by nid desc ";
-	// $sql .= "limit $limit ";
+	$sql .= "limit $limit ";
 
 	$stmt = sirius_sql_query($sql, array());
 
@@ -72,7 +97,7 @@ function sirius_smf_elections_cleanup_employer() {
 	foreach ($election_nids as $election_nid) {
 		++$count;
 		$election_node = node_load($election_nid);
-		sirius_minilog("Cleaning up $count / $total: " . $election_node->title . " ($election_nid)");
+		sirius_minilog("Cleaning up $count / $total / $grand_total: " . $election_node->title . " ($election_nid)");
 		sirius_minilog_indent();
 		$employer_nid = sirius_smf_election_cleanup_guess_employer($election_node);
 		sirius_minilog("Setting employer: $employer_nid");
@@ -97,9 +122,9 @@ function sirius_smf_election_cleanup_guess_employer($election_node) {
 	}
 	if (!$default_employer_nid) {
 		sirius_minilog("No default employer found. Please create an employer with ID [UK].");
+		exit();
 		return;
 	}
-
 
 	$worker_nid = $election_node->field_sirius_worker['und'][0]['target_id'];
 	if (!$worker_nid) {
